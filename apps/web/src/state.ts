@@ -1,6 +1,7 @@
 // État de la vue et règles d'interface, sans dépendance à React (testables).
 
 import type {
+  Assignment,
   ExportFormat,
   Indicators,
   MachineProfile,
@@ -8,6 +9,8 @@ import type {
   MotifPayload,
   OptimizeReport,
   RuleResult,
+  Stitch,
+  StitchType,
 } from "./types";
 
 export interface ViewState {
@@ -30,6 +33,117 @@ export const DEFAULT_HOOP: HoopView = {
   heightMm: 120,
   label: "120 Square 120 × 120 mm",
 };
+
+export type ArtworkKind = "svg" | "image";
+
+export type BitmapBackgroundMode = "none" | "auto_borders" | "color";
+export type BitmapBackgroundScope = "connected" | "all";
+
+/** Réglages de digitalisation d'une image raster. */
+export interface BitmapSettings {
+  maxColors: number;
+  targetWidthMm: number;
+  simplifyMm: number;
+  backgroundMode: BitmapBackgroundMode;
+  backgroundColor: string;
+  backgroundTolerance: number;
+  backgroundScope: BitmapBackgroundScope;
+  /** Liste de couleurs #rrggbb séparées par des virgules. */
+  excludeColors: string;
+}
+
+export const BITMAP_SETTINGS_DEFAULTS: BitmapSettings = {
+  maxColors: 8,
+  targetWidthMm: 100,
+  simplifyMm: 0.4,
+  backgroundMode: "auto_borders",
+  backgroundColor: "#ffffff",
+  backgroundTolerance: 18,
+  backgroundScope: "connected",
+  excludeColors: "",
+};
+
+export const BITMAP_LIMITS = {
+  maxColors: { min: 2, max: 16 },
+  targetWidthMm: { min: 20, max: 360 },
+  simplifyMm: { min: 0.1, max: 1.5 },
+  backgroundTolerance: { min: 0, max: 60 },
+} as const;
+
+export const BITMAP_BACKGROUND_MODES: { value: BitmapBackgroundMode; label: string }[] = [
+  { value: "none", label: "Aucun" },
+  { value: "auto_borders", label: "Automatique (bords)" },
+  { value: "color", label: "Couleur choisie" },
+];
+
+export const BITMAP_BACKGROUND_SCOPES: { value: BitmapBackgroundScope; label: string }[] = [
+  { value: "connected", label: "Connectées aux bords" },
+  { value: "all", label: "Toutes zones" },
+];
+
+/** Choix de simplification proposés dans l'interface, en millimètres. */
+export const BITMAP_SIMPLIFY_OPTIONS = [
+  { value: 0.2, label: "Faible — 0,2 mm" },
+  { value: 0.4, label: "Moyenne — 0,4 mm" },
+  { value: 0.8, label: "Forte — 0,8 mm" },
+] as const;
+
+/** Applique les bornes des réglages bitmap, y compris aux valeurs saisies. */
+export function normalizeBitmapSettings(settings: Partial<BitmapSettings>): BitmapSettings {
+  const finite = (value: number | undefined, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  const maxColors = Math.round(
+    clamp(
+      finite(settings.maxColors, BITMAP_SETTINGS_DEFAULTS.maxColors),
+      BITMAP_LIMITS.maxColors.min,
+      BITMAP_LIMITS.maxColors.max,
+    ),
+  );
+  const targetWidthMm = clamp(
+    finite(settings.targetWidthMm, BITMAP_SETTINGS_DEFAULTS.targetWidthMm),
+    BITMAP_LIMITS.targetWidthMm.min,
+    BITMAP_LIMITS.targetWidthMm.max,
+  );
+  const simplifyMm = clamp(
+    finite(settings.simplifyMm, BITMAP_SETTINGS_DEFAULTS.simplifyMm),
+    BITMAP_LIMITS.simplifyMm.min,
+    BITMAP_LIMITS.simplifyMm.max,
+  );
+  const backgroundTolerance = clamp(
+    finite(settings.backgroundTolerance, BITMAP_SETTINGS_DEFAULTS.backgroundTolerance),
+    BITMAP_LIMITS.backgroundTolerance.min,
+    BITMAP_LIMITS.backgroundTolerance.max,
+  );
+  const backgroundMode = BITMAP_BACKGROUND_MODES.some(
+    (option) => option.value === settings.backgroundMode,
+  )
+    ? (settings.backgroundMode as BitmapBackgroundMode)
+    : BITMAP_SETTINGS_DEFAULTS.backgroundMode;
+  const backgroundScope = BITMAP_BACKGROUND_SCOPES.some(
+    (option) => option.value === settings.backgroundScope,
+  )
+    ? (settings.backgroundScope as BitmapBackgroundScope)
+    : BITMAP_SETTINGS_DEFAULTS.backgroundScope;
+  const backgroundColor = /^#[0-9a-f]{6}$/i.test(settings.backgroundColor ?? "")
+    ? (settings.backgroundColor as string)
+    : BITMAP_SETTINGS_DEFAULTS.backgroundColor;
+  const excludeColors = (settings.excludeColors ?? "").trim();
+  return {
+    maxColors,
+    targetWidthMm,
+    simplifyMm,
+    backgroundMode,
+    backgroundColor,
+    backgroundTolerance,
+    backgroundScope,
+    excludeColors,
+  };
+}
+
+/** Un SVG comme une image raster peuvent désormais être générés. */
+export function canGenerateArtwork(artwork: { kind: ArtworkKind } | null): boolean {
+  return artwork !== null;
+}
 
 /** Cadre réel d'un profil machine, s'il est correctement dimensionné. */
 export function hoopFromMachine(machine: MachineProfile | null | undefined): HoopView | null {
@@ -233,6 +347,182 @@ Aiguille : ${escapeHtml(fabric.needle)}</p>
 ${warnings}
 <p class="meta">Fiche générée localement — aucune donnée n'est envoyée sur Internet.</p>
 </body></html>`;
+}
+
+// ---------------------------------------------------------------------------
+// Aperçu rapide / réaliste : mode global, couleurs et progression.
+// ---------------------------------------------------------------------------
+
+/** Mode d'aperçu partagé par tous les écrans affichant un motif. */
+export type PreviewMode = "quick" | "realistic";
+
+export const PREVIEW_MODE_KEY = "broderie.previewMode";
+export const DEFAULT_PREVIEW_MODE: PreviewMode = "quick";
+
+/** Sous-ensemble du stockage local utilisé pour la persistance du mode. */
+export interface PreviewModeStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/** Lecture défensive : toute valeur absente ou inconnue retombe sur « rapide ». */
+export function parsePreviewMode(raw: unknown): PreviewMode {
+  return raw === "realistic" ? "realistic" : DEFAULT_PREVIEW_MODE;
+}
+
+export function loadPreviewMode(storage?: PreviewModeStorage | null): PreviewMode {
+  if (!storage) return DEFAULT_PREVIEW_MODE;
+  try {
+    return parsePreviewMode(storage.getItem(PREVIEW_MODE_KEY));
+  } catch {
+    return DEFAULT_PREVIEW_MODE;
+  }
+}
+
+export function savePreviewMode(
+  mode: PreviewMode,
+  storage?: PreviewModeStorage | null,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(PREVIEW_MODE_KEY, mode);
+  } catch {
+    // Stockage indisponible (navigation privée, quota) : le mode reste en mémoire.
+  }
+}
+
+export function togglePreviewMode(mode: PreviewMode): PreviewMode {
+  return mode === "quick" ? "realistic" : "quick";
+}
+
+/** Palette technique du mode rapide, conservée par type de point. */
+export const STITCH_TYPE_COLORS: Record<StitchType, string> = {
+  satin: "#c0392b",
+  fill: "#2c7fb8",
+  run: "#1e8449",
+  zigzag: "#8e44ad",
+  jump: "#8a8a8a",
+  trim: "#8a8a8a",
+};
+
+/** Part de blanc ajoutée à la teinte d'un type pour la sous-couche (rapide). */
+export const UNDERLAY_LIGHTEN = 0.45;
+
+function hexChannels(color: string): [number, number, number] | null {
+  const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim());
+  if (!match) return null;
+  const hex = match[1];
+  const full =
+    hex.length === 3
+      ? hex
+          .split("")
+          .map((part) => part + part)
+          .join("")
+      : hex;
+  return [
+    Number.parseInt(full.slice(0, 2), 16),
+    Number.parseInt(full.slice(2, 4), 16),
+    Number.parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+/** Éclaircit une couleur hexadécimale ; toute autre notation est renvoyée telle quelle. */
+export function lightenColor(color: string, amount = UNDERLAY_LIGHTEN): string {
+  const channels = hexChannels(color);
+  if (!channels) return color;
+  const ratio = Math.max(0, Math.min(1, amount));
+  const [r, g, b] = channels.map((channel) =>
+    Math.round(channel + (255 - channel) * ratio),
+  );
+  const hex = (value: number) => value.toString(16).padStart(2, "0");
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
+}
+
+/**
+ * Couleur effective d'un point.
+ *
+ * - Rapide : palette technique par type, sous-couche éclaircie.
+ * - Réaliste : couleur du fil affecté (`assignment`), puis palette par type,
+ *   puis noir — ordre strict, sans dépendance à l'API.
+ */
+export function stitchColor(
+  stitch: Pick<Stitch, "stitch_type" | "underlayer" | "color_index">,
+  assignment: Assignment[],
+  mode: PreviewMode,
+): string {
+  if (mode === "realistic") {
+    const entry = assignment.find(
+      (item) => item.color_index === stitch.color_index && Boolean(item.color),
+    );
+    if (entry) return entry.color;
+  }
+  const base = STITCH_TYPE_COLORS[stitch.stitch_type] ?? "#000000";
+  if (mode === "quick" && stitch.underlayer) {
+    return lightenColor(base, UNDERLAY_LIGHTEN);
+  }
+  return base;
+}
+
+/**
+ * Répartition des points à l'écran : le rapide tronque net, le réaliste
+ * conserve la suite du motif en fantôme.
+ */
+export function simulationCounts(
+  index: number,
+  total: number,
+  mode: PreviewMode,
+): { solid: number; ghost: number } {
+  const safeTotal = Math.max(0, Math.floor(total));
+  const solid = Math.max(0, Math.min(safeTotal, Math.round(index)));
+  return { solid, ghost: mode === "realistic" ? safeTotal - solid : 0 };
+}
+
+/** Sous-ensemble du profil tissu nécessaire à l'aperçu. */
+export interface FabricLook {
+  id?: string;
+  preview_color?: string;
+  weave_pitch_mm?: number;
+}
+
+export const FABRIC_PREVIEW_FALLBACK = "#e9dcc3";
+
+const FABRIC_PREVIEW_COLORS: Record<string, string> = {
+  coton: "#f3ecdd",
+  jersey: "#e9e2d2",
+  denim: "#66788f",
+};
+
+const FABRIC_WEAVE_MM: Record<string, number> = {
+  coton: 0.5,
+  jersey: 0.42,
+  denim: 0.35,
+};
+
+/** Couleur d'aperçu du tissu : preset, puis table par identifiant, puis repli. */
+export function fabricPreviewColor(fabric?: FabricLook | null): string {
+  if (fabric?.preview_color) return fabric.preview_color;
+  if (fabric?.id && FABRIC_PREVIEW_COLORS[fabric.id]) return FABRIC_PREVIEW_COLORS[fabric.id];
+  return FABRIC_PREVIEW_FALLBACK;
+}
+
+/** Pas de trame du tissu, en millimètres. */
+export function fabricWeavePitchMm(fabric?: FabricLook | null): number {
+  if (typeof fabric?.weave_pitch_mm === "number" && fabric.weave_pitch_mm > 0) {
+    return fabric.weave_pitch_mm;
+  }
+  if (fabric?.id && FABRIC_WEAVE_MM[fabric.id]) return FABRIC_WEAVE_MM[fabric.id];
+  return FABRIC_WEAVE_MM.coton;
+}
+
+/** Couleur atténuée du mode rapide : même tissu, plus clair, sans trame. */
+export function quickFabricColor(fabric?: FabricLook | null): string {
+  return lightenColor(fabricPreviewColor(fabric), 0.2);
+}
+
+/** Échelle quantifiée en puissance de 2 (clé du cache de rendu réaliste). */
+export function scaleBucket(scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) return 1;
+  return 2 ** Math.ceil(Math.log2(scale));
 }
 
 /** Résumé des indicateurs pour l'interface (libellés fournis par l'API). */

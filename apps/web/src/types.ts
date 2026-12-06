@@ -114,6 +114,10 @@ export interface FabricProfile {
   stabilizer: string;
   stabilizer_reason: string;
   needle: string;
+  /** Couleur d'aperçu du tissu (hex sRGB) ; absente des anciens presets. */
+  preview_color?: string;
+  /** Pas de la trame d'aperçu en millimètres ; absent des anciens presets. */
+  weave_pitch_mm?: number;
 }
 
 export interface OptimizeStats {

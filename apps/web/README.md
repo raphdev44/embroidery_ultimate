@@ -16,7 +16,8 @@ l'étape (import, qualité, export) et le contexte machine/tissu. La fenêtre ne
 défile jamais au niveau du document (`100dvh`), ce qui évite les barres de
 défilement de page une fois embarquée. Toutes les cartes d'options, les blocs
 du panneau et l'inspecteur Éditer/Composer se replient. Raccourcis :
-`Ctrl/Cmd + 1…5` pour les étapes, `Ctrl/Cmd + B` pour le panneau latéral.
+`Ctrl/Cmd + 1…5` pour les étapes, `Ctrl/Cmd + B` pour le panneau latéral,
+`Alt+A` pour basculer l'aperçu rapide/réaliste (hors champ de saisie).
 
 Les surfaces utilisent du verre dépoli (`backdrop-filter`), des dégradés chauds
 très légers et des bordures claires ; le build Vite cible Chrome 120+ pour que
@@ -38,8 +39,13 @@ L'application est un studio à cinq étapes ; la barre latérale garde sous la
 main le nom du motif, et l'inspecteur la machine, le cadre et le tissu. Un
 bandeau résume points, couleurs, dimensions et état qualité du motif courant.
 
-1. **Digitaliser** — glisser-déposer un SVG (PNG/JPEG seulement prévisualisés),
-   choisir machine/cadre et tissu (les 14 cercles standard de la Pfaff 750 sont
+1. **Digitaliser** — glisser-déposer un SVG ou une image PNG/JPEG, régler pour
+   une image le nombre de couleurs (2 à 16, défaut 8), la largeur cible (20 à
+   360 mm, défaut 100) et la simplification (Faible 0,2 / Moyenne 0,4 / Forte
+   0,8 mm), le fond (Aucun / Automatique (bords) / Couleur choisie avec
+   tolérance 0–60), la portée (Connectées aux bords / Toutes zones) et les
+   couleurs exclues (`#rrggbb` séparés par des virgules), choisir machine/cadre
+   et tissu (les 14 cercles standard de la Pfaff 750 sont
    des profils distincts, avec leur limite d'export T9), générer
    (multipart vers `/api/generate`) ou charger la démonstration
    (`/api/demo-motif`), puis lire le plan de broderie (zoom molette, glisser).
@@ -85,13 +91,55 @@ Aucune donnée métier (presets, indicateurs, alertes, textes) n'est codée en
 dur : tout vient de l'API. Seuls les libellés de types de points du canvas et
 les intitulés de sections sont de la présentation.
 
+## Aperçus — rapide et réaliste
+
+Chaque écran qui affiche un motif (Motif, Aperçu, Composer, Éditer) porte dans
+l'en-tête du canvas un switch segmenté **Rapide | Réaliste** ; l'écran Export en
+affiche une miniature avec le même switch. Le mode est **global** (état `App`,
+valeur par défaut `rapide`, clé `localStorage` `broderie.previewMode`, valeur
+absente ou invalide → rapide). Basculer ne change que le rendu : ni appel API,
+ni régénération, ni changement de zoom, de pan, de simulation (index, lecture,
+vitesse), de surlignage ou de tissu. Basculer pendant une lecture ne l'arrête
+pas.
+
+- **Rapide** (technique) : segments batchés par style effectif, largeur d'écran
+  constante, palette par type (satin, remplissage, liaison, zigzag),
+  sous-couche distinguée par une teinte claire, sauts en pointillés gris,
+  coupes matérialisées par un losange, points futurs tronqués à l'index.
+- **Réaliste** (indicatif) : fond du tissu du preset (`preview_color`) avec
+  trame procédurale ancrée en millimètres (`weave_pitch_mm`, fondue sous
+  ~1,5 px/mm pour éviter le moiré), fils en capsules de 0,38 mm (constante du
+  code), couleur résolue par affectation de l'API puis par type, ombre portée
+  et reflet sur satin/remplissage. Les sauts et les coupes ne sont pas dessinés
+  au repos ; pendant la lecture, les points futurs restent en fantôme (alpha
+  0,12), le point courant est cerclé et seul le saut traversé apparaît en
+  pointillé. La grille et le repère centre sont fondus. La légende liste les
+  fils du motif avec la mention « aperçu indicatif, ne remplace pas un test de
+  broderie ».
+- **Performance** : pendant un zoom ou un pan actif, le rendu repasse
+  provisoirement en rapide et revient au réaliste stabilisé ~120 ms après la
+  fin du geste. Au repos, le rendu réaliste complet est mis en cache hors
+  écran (3 entrées maximum, clé motif + tissu + échelle quantifiée en puissance
+de deux + DPR plafonné à 2) ; pendant la lecture, le dessin reste direct et
+  batché.
+
+Checklist manuelle (si vitest n'est pas disponible) :
+
+1. basculer Rapide ↔ Réaliste sur Motif, Aperçu, Composer, Éditer et Export ;
+2. basculer **pendant** une lecture : la lecture continue au même index ;
+3. basculer avec une alerte surlignée : le halo reste sur les mêmes points ;
+4. zoomer et déplacer : le geste reste fluide, le réaliste se stabilise après ;
+5. vérifier le motif de démonstration (739 points) dans les deux modes ;
+6. vérifier un gros motif (≥ 40 000 points) : pas de gel durable, l'aperçu
+   réaliste reste indicatif.
+
 ## API consommée
 
 | Méthode | Chemin | Usage |
 |---|---|---|
 | GET | `/api/presets` | machines, tissus, valeurs par défaut |
 | GET | `/api/demo-motif` | motif de démonstration (739 points) |
-| POST | `/api/generate` | multipart `artwork` + `machine_id` + `fabric_id` |
+| POST | `/api/generate` | multipart `artwork` + `machine_id` + `fabric_id` (+ pour un PNG/JPEG : `max_colors`, `target_width_mm`, `simplify_mm`, `satin_limit_mm`, `background_mode`, `background_color`, `background_tolerance`, `background_scope`, `exclude_colors`) |
 | POST | `/api/correct` | `{motif, rule, indices, machine_id}` |
 | POST | `/api/optimize` | `{motif, machine_id}` → motif optimisé + rapport |
 | POST | `/api/compose` | `{name, machine_id, fabric_id, elements[]}` → motif composé |
@@ -99,9 +147,9 @@ les intitulés de sections sont de la présentation.
 | POST | `/api/export/dst` | `{motif, machine_id}` → octets DST (`x-dst-*`) |
 | POST | `/api/export/pes` | `{motif, machine_id}` → octets PES (`x-pes-*`) |
 
-Erreurs : JSON `{ "erreur": true, "message": "…" }` en français (422 pour un
-PNG/JPEG en génération, pour un motif hors cadre, ou pour une règle non
-corrigeable).
+Erreurs : JSON `{ "erreur": true, "message": "…" }` en français (422 pour une
+image corrompue ou hors limites, des réglages bitmap hors bornes, un motif hors
+cadre, ou une règle non corrigeable).
 
 ## Développement
 
@@ -144,9 +192,16 @@ itérer sur l'interface avec HMR, garder le couple `cargo run -p broderie-api`
 
 ## Limites connues
 
-- L'aperçu d'un PNG/JPEG est possible, mais la génération depuis une photo est
-  refusée (422) : elle arrive après le MVP.
-- Le canvas affiche tous les points du motif, sans rendu filaire réaliste.
+- La digitalisation bitmap v2 quantifie en CIELAB après un filtre médian 3×3,
+  retire le fond par couleur/portée, soustrait les trous et classe chaque
+  composante par épaisseur mesurée (run axial, satin sur rails, remplissage
+  orienté). Les micro-zones sous 1 mm² sont fusionnées ou comptées comme bruit.
+  Les formats GIF, WebP, AVIF et PDF sont refusés ; le mode photo mélangé
+  (Sfumato) et l'édition manuelle des contours restent hors périmètre.
+- Le canvas affiche tous les points du motif ; l'aperçu réaliste est une
+  maquette de fils (épaisseur et couleur uniques par point), pas une simulation
+  physique du point de broderie. Le réaliste n'est pas partagé entre écrans
+  pour son cadrage : chaque canvas garde son zoom/pan local.
 - L'affectation SVG v1 utilise l'emprise (pas de squelette médian) : une bande
   diagonale est traitée comme son cadre, et une forme à plusieurs sous-chemins
   n'est remplie que sur le plus grand.
@@ -156,7 +211,8 @@ itérer sur l'interface avec HMR, garder le couple `cargo run -p broderie-api`
   lettres accentuées sont ramenées sur les capitales.
 - La sauvegarde de projets (document de composition réouvrable) n'est pas
   encore proposée : la composition vit dans la session du navigateur.
-- Checklist manuelle si vitest n'est pas disponible : charger un SVG, choisir
-  jersey, générer, cliquer une alerte, corriger T4, éditer (rotation, miroir),
-  composer un cadre et un texte, contrôler, lancer la lecture, exporter le DST
-  (message avec points/enregistrements/octets), télécharger la fiche.
+- Checklist manuelle si vitest n'est pas disponible : charger un SVG puis un
+  PNG et un JPEG, modifier couleurs/largeur/simplification et le fond, générer, choisir
+  jersey, cliquer une alerte, corriger T4, éditer (rotation, miroir), composer
+  un cadre et un texte, contrôler, lancer la lecture, exporter le DST (message
+  avec points/enregistrements/octets), télécharger la fiche.

@@ -5,6 +5,8 @@
 //! presets.
 
 pub mod assign;
+pub mod assign_bitmap;
+pub mod bitmap;
 pub mod compensation;
 pub mod compose;
 pub mod correct;

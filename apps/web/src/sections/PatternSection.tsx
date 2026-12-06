@@ -1,12 +1,14 @@
 import PatternCanvas from "./PatternCanvas";
 import Section from "./Section";
-import { indicatorRows, type HoopView } from "../state";
+import { indicatorRows, type HoopView, type PreviewMode } from "../state";
 import type { MotifPayload } from "../types";
 
 interface Props {
   payload: MotifPayload | null;
   hoop: HoopView;
   highlight: number[];
+  previewMode: PreviewMode;
+  onPreviewModeChange: (mode: PreviewMode) => void;
   /** Étire le canvas sur toute la hauteur disponible. */
   fill?: boolean;
   /** Masque le tableau d'indicateurs (déjà résumé dans l'inspecteur). */
@@ -17,6 +19,8 @@ export default function PatternSection({
   payload,
   hoop,
   highlight,
+  previewMode,
+  onPreviewModeChange,
   fill = false,
   showIndicators = true,
 }: Props) {
@@ -24,7 +28,7 @@ export default function PatternSection({
     <Section
       number={4}
       title="Motif"
-      hint="Couleurs par type de point, sauts en pointillés. Cliquez une alerte pour surligner les points concernés."
+      hint="Rapide pour la géométrie et l'ordre de piquage, réaliste pour juger le rendu final. Cliquez une alerte pour surligner les points concernés."
       collapsible={false}
       fill={fill}
     >
@@ -33,6 +37,10 @@ export default function PatternSection({
           motif={payload?.motif ?? null}
           hoop={hoop}
           highlight={highlight}
+          assignment={payload?.assignment}
+          fabric={payload?.fabric}
+          previewMode={previewMode}
+          onPreviewModeChange={onPreviewModeChange}
           ariaLabel="Aperçu du motif de broderie"
         />
         {showIndicators ? (

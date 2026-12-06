@@ -1,12 +1,14 @@
 import { useState } from "react";
 
 import PatternCanvas from "./PatternCanvas";
-import type { HoopView } from "../state";
+import type { HoopView, PreviewMode } from "../state";
 import type { EditOperation, MotifPayload } from "../types";
 
 interface Props {
   payload: MotifPayload | null;
   hoop: HoopView;
+  previewMode: PreviewMode;
+  onPreviewModeChange: (mode: PreviewMode) => void;
   busy: boolean;
   error: string | null;
   message: string | null;
@@ -22,7 +24,16 @@ function mm(value: number): string {
   return `${value.toFixed(1).replace(".", ",")} mm`;
 }
 
-export default function EditSection({ payload, hoop, busy, error, message, onEdit }: Props) {
+export default function EditSection({
+  payload,
+  hoop,
+  previewMode,
+  onPreviewModeChange,
+  busy,
+  error,
+  message,
+  onEdit,
+}: Props) {
   const [dx, setDx] = useState(5);
   const [dy, setDy] = useState(0);
   const [angle, setAngle] = useState(90);
@@ -57,6 +68,10 @@ export default function EditSection({ payload, hoop, busy, error, message, onEdi
         <PatternCanvas
           motif={payload?.motif ?? null}
           hoop={hoop}
+          assignment={payload?.assignment}
+          fabric={payload?.fabric}
+          previewMode={previewMode}
+          onPreviewModeChange={onPreviewModeChange}
           ariaLabel="Motif en cours d'édition"
         />
         <div className="stage-caption">

@@ -1,7 +1,8 @@
 # projet_broderie
 
-Atelier de broderie local pour Pfaff Creative Expression 750 : digitalisation SVG,
-édition, composition, contrôle qualité, simulation et export DST (PES expérimental).
+Atelier de broderie local pour Pfaff Creative Expression 750 : digitalisation SVG
+et bitmap (PNG/JPEG), édition, composition, contrôle qualité, simulation et export
+DST (PES expérimental).
 
 ## Arborescence
 
@@ -67,8 +68,8 @@ Pfaff et de l'usage en intégration continue.
 
 ## Démarrage MVP
 
-Atelier de broderie local : **digitaliser** un artwork SVG → choisir machine et
-tissu → générer un motif → **éditer** le motif (translation, rotation, miroir,
+Atelier de broderie local : **digitaliser** un artwork SVG ou une image PNG/JPEG →
+choisir machine et tissu → générer un motif → **éditer** le motif (translation, rotation, miroir,
 échelle, suppression de couleur) → **composer** plusieurs éléments (formes,
 lettrage vectoriel intégré, motifs déjà brodés) → **contrôler** les onze règles
 qualité en français → **simuler** et **exporter** un DST vérifié (ou un PES
@@ -78,6 +79,54 @@ production.
 Architecture : workspace Cargo (`crates/engine` moteur pur, `crates/api` service
 Axum) + frontend React/Vite (`apps/web`). Aucune donnée métier n'est codée en
 dur côté front : presets, indicateurs, alertes et points viennent de l'API.
+
+### Digitalisation bitmap (PNG/JPEG)
+
+Le même endpoint `/api/generate` accepte désormais un SVG ou une image **PNG ou
+JPEG**. La v2 remplace l'ancienne approche : filtre médian 3×3 puis majorité 3×3
+sur la grille de labels (liserés d'anti-aliasing absorbés), quantification
+déterministe **CIELAB** (median-cut complété par les teintes les plus éloignées
+de l'histogramme, k-moyennes pondérées, fusion des nuances à moins de 25 de
+distance Lab, conversion D65 maison), retrait du fond,
+composantes connexes mesurées (transformée de distance et moments/PCA), trous
+soustraits, puis affectation dédiée `assign_bitmap` :
+
+- trait fin (≤ 0,9 mm) → **run axial** (axe médian apparié, jamais le périmètre) ;
+- bande ou anneau (≤ `satin_limit_mm`, allongement ≥ 1,2 ou anneau) → **satin**
+  sur rails appariés le long du contour ;
+- surface → **remplissage** tatami orienté sur l'angle principal, trous soustraits,
+  puis une passe de contour.
+
+Ordre de piquage par couleur : satin → remplissage → contour, avec le plus
+proche voisin + 2-opt existant à l'intérieur de chaque passe. Les sous-couches et
+la compensation restent celles des générateurs et du preset tissu ; aucune
+nouvelle règle qualité. Le contrat de réponse est inchangé.
+
+Paramètres multipart optionnels (valeurs par défaut entre parenthèses) :
+
+- `max_colors` : 2 à 16 (**8**) ;
+- `target_width_mm` : 20 à 360 mm (**100**) ;
+- `simplify_mm` : 0,1 à 1,5 mm (**0,4**). L'interface propose Faible 0,2,
+  Moyenne 0,4 et Forte 0,8 mm ;
+- `satin_limit_mm` : 3 à 12 mm (**5**), épaisseur maximale d'une bande satin ;
+- `background_mode` : `none` | `auto_borders` (**auto_borders**) | `color` ;
+- `background_color` : couleur `#rrggbb`, **obligatoire** en mode `color` ;
+- `background_tolerance` : 0 à 60 (**18**), distance Lab de sélection du fond ;
+- `background_scope` : `connected` (**connected**, zones reliées aux bords par
+  flood-fill 4-connecté) | `all` (toutes les zones de la couleur) ;
+- `exclude_colors` : une ou plusieurs couleurs `#rrggbb` séparées par des
+  virgules, retirées quelle que soit la portée.
+
+Un mode de fond qui ne retire rien produit un avertissement en français ; les
+micro-composantes sous **1 mm²** sont fusionnées dans le label voisin majoritaire
+ou écartées avec un comptage explicite.
+
+Limites : upload plafonné à **10 Mio** avant décodage, source limitée à
+8 000 px par côté et 40 Mpx, image d'analyse réduite à 1 200 px sur le grand
+côté. Les pixels d'alpha inférieur à 128 sont ignorés ; les pixels
+semi-transparents sont composés sur blanc. Formats acceptés : PNG et JPEG
+uniquement (pas de GIF, WebP, AVIF ni PDF) ; le **mode photo mélangé de type
+Sfumato reste hors périmètre**, comme l'édition manuelle des contours segmentés.
 
 ### Prérequis
 
@@ -128,7 +177,7 @@ broderie-api` + `npm --prefix apps/web run dev`.
 ### Tests
 
 ```bash
-cargo test --workspace                       # parité, DST octet-pour-octet, PES, studio, API (92 tests)
+cargo test --workspace                       # parité, DST octet-pour-octet, PES, studio, bitmap v2, API (116 tests)
 npm --prefix apps/web test                   # état du front (vitest)
 python -m pytest                             # oracle Python : 70 tests attendus, verts
 ```

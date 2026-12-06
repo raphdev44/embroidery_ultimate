@@ -23,11 +23,18 @@ import PreviewSection from "./sections/PreviewSection";
 import QualitySection from "./sections/QualitySection";
 import { INITIAL_SIMULATION, type SimulationState } from "./simulation";
 import {
+  BITMAP_SETTINGS_DEFAULTS,
   DEFAULT_HOOP,
   availableFormats,
+  canGenerateArtwork,
   hoopFromMachine,
+  loadPreviewMode,
   optimizeSummary,
   productionSheetHtml,
+  savePreviewMode,
+  togglePreviewMode,
+  type BitmapSettings,
+  type PreviewMode,
 } from "./state";
 import type {
   ComposeElement,
@@ -50,7 +57,7 @@ const MODES: {
     id: "digitaliser",
     label: "Digitaliser",
     index: "01",
-    hint: "Importer un SVG, choisir le cadre et générer un plan de broderie.",
+    hint: "Importer un SVG ou une image, choisir le cadre et générer un plan de broderie.",
   },
   {
     id: "editer",
@@ -82,6 +89,15 @@ function mm(value: number): string {
   return `${value.toFixed(1).replace(".", ",")} mm`;
 }
 
+/** Stockage local, tolérant aux contextes où il est inaccessible. */
+function modeStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [mode, setMode] = useState<Mode>("digitaliser");
   const [contextOpen, setContextOpen] = useState(() => window.innerWidth > 1180);
@@ -95,6 +111,7 @@ export default function App() {
 
   const [artwork, setArtwork] = useState<ArtworkState | null>(null);
   const [artworkError, setArtworkError] = useState<string | null>(null);
+  const [bitmapSettings, setBitmapSettings] = useState<BitmapSettings>(BITMAP_SETTINGS_DEFAULTS);
   const artworkUrl = useRef<string | null>(null);
 
   const [payload, setPayload] = useState<MotifPayload | null>(null);
@@ -124,6 +141,10 @@ export default function App() {
   const [highlight, setHighlight] = useState<number[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [simulation, setSimulation] = useState<SimulationState>(INITIAL_SIMULATION);
+  // Mode d'aperçu global : une seule source de vérité pour tous les écrans.
+  const [previewMode, setPreviewMode] = useState<PreviewMode>(() =>
+    loadPreviewMode(modeStorage()),
+  );
 
   useEffect(() => {
     fetchPresets()
@@ -152,6 +173,10 @@ export default function App() {
     payloadRef.current = payload;
   }, [payload]);
 
+  useEffect(() => {
+    savePreviewMode(previewMode, modeStorage());
+  }, [previewMode]);
+
   const applyPayload = useCallback((next: MotifPayload) => {
     payloadRef.current = next;
     // Le cadre et le tissu affichés suivent toujours le payload évalué par l'API.
@@ -170,6 +195,10 @@ export default function App() {
     setExportFormat(formats[0] ?? "dst");
   }, []);
 
+  const handlePreviewMode = useCallback((next: PreviewMode) => {
+    setPreviewMode(next);
+  }, []);
+
   const handleName = useCallback((value: string) => {
     setMotifName(value);
     motifNameRef.current = value;
@@ -183,7 +212,7 @@ export default function App() {
     const isImage = /^image\/(png|jpeg)$/.test(file.type) || /\.(png|jpe?g)$/i.test(file.name);
     if (!isSvg && !isImage) {
       setArtworkError(
-        "Format non pris en charge : choisissez un SVG (brodé), ou un PNG/JPEG pour l'aperçu.",
+        "Format non pris en charge : choisissez un SVG, un PNG ou un JPEG.",
       );
       return;
     }
@@ -205,7 +234,7 @@ export default function App() {
 
   const handleGenerate = useCallback(async () => {
     if (!artwork) {
-      setGenerateError("Chargez d'abord un artwork SVG.");
+      setGenerateError("Chargez d'abord un artwork.");
       return;
     }
     setLoading(true);
@@ -214,7 +243,7 @@ export default function App() {
     setExportMessage(null);
     setExportError(null);
     try {
-      const data = await generate(artwork.file, machineId, fabricId);
+      const data = await generate(artwork.file, machineId, fabricId, bitmapSettings);
       applyPayload(data);
       setGenerateInfo(
         `Motif généré : ${data.indicators.total_points} points, ${data.indicators.color_count} couleur(s).`,
@@ -226,7 +255,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [applyPayload, artwork, fabricId, machineId]);
+  }, [applyPayload, artwork, bitmapSettings, fabricId, machineId]);
 
   const handleDemo = useCallback(async () => {
     setLoading(true);
@@ -417,6 +446,25 @@ export default function App() {
     [composeNow, elements.length],
   );
 
+  // Alt+A bascule l'aperçu rapide/réaliste, hors champs de saisie.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key.toLowerCase() !== "a") return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setPreviewMode((current) => togglePreviewMode(current));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   // Codes desktop : Ctrl/Cmd + 1…5 pour changer d'étape, Ctrl/Cmd + B pour
   // replier l'inspecteur de contexte.
   useEffect(() => {
@@ -466,12 +514,10 @@ export default function App() {
     >
       <header className="titlebar">
         <div className="titlebar-brand">
-          <span className="app-glyph" aria-hidden="true">
-            ✳
-          </span>
+          <img className="app-glyph" src="/brand-logo.png" alt="" aria-hidden="true" />
           <div className="titlebar-titles">
             <strong>Atelier de broderie</strong>
-            <span>Studio local</span>
+            <span>Studio fleur de fil</span>
           </div>
         </div>
 
@@ -602,6 +648,8 @@ export default function App() {
                 payload={payload}
                 hoop={hoop}
                 highlight={highlight}
+                previewMode={previewMode}
+                onPreviewModeChange={handlePreviewMode}
                 fill
                 showIndicators={false}
               />
@@ -611,6 +659,8 @@ export default function App() {
               <EditSection
                 payload={payload}
                 hoop={hoop}
+                previewMode={previewMode}
+                onPreviewModeChange={handlePreviewMode}
                 busy={editing}
                 error={editError}
                 message={editMessage}
@@ -624,6 +674,8 @@ export default function App() {
                 onChange={setElements}
                 payload={composed}
                 hoop={hoop}
+                previewMode={previewMode}
+                onPreviewModeChange={handlePreviewMode}
                 busy={composing}
                 error={composeError}
                 canAddCurrentMotif={payload !== null}
@@ -636,6 +688,8 @@ export default function App() {
                 payload={payload}
                 hoop={hoop}
                 highlight={highlight}
+                previewMode={previewMode}
+                onPreviewModeChange={handlePreviewMode}
                 fill
                 showIndicators={false}
               />
@@ -645,6 +699,8 @@ export default function App() {
               <PreviewSection
                 payload={payload}
                 hoop={hoop}
+                previewMode={previewMode}
+                onPreviewModeChange={handlePreviewMode}
                 simulation={simulation}
                 onSimulation={setSimulation}
               />
@@ -680,11 +736,14 @@ export default function App() {
                 />
                 <GenerateSection
                   loading={loading}
-                  canGenerate={artwork !== null}
+                  canGenerate={canGenerateArtwork(artwork)}
+                  isRaster={artwork?.kind === "image"}
+                  bitmapSettings={bitmapSettings}
                   error={generateError}
                   info={generateInfo}
                   warnings={warnings}
                   payload={payload}
+                  onBitmapSettings={setBitmapSettings}
                   onGenerate={handleGenerate}
                   onDemo={handleDemo}
                 />
@@ -703,6 +762,9 @@ export default function App() {
             ) : mode === "exporter" ? (
               <ExportSection
                 payload={payload}
+                hoop={hoop}
+                previewMode={previewMode}
+                onPreviewModeChange={handlePreviewMode}
                 busy={exporting}
                 format={exportFormat}
                 message={exportMessage}
@@ -726,7 +788,7 @@ export default function App() {
         <span className="status-sep" aria-hidden="true" />
         <span className="status-machine">{hoop.label}</span>
         <span className="status-spacer" />
-        <span className="status-tip">Ctrl+1…5 étapes · Ctrl+B contexte</span>
+        <span className="status-tip">Ctrl+1…5 étapes · Ctrl+B contexte · Alt+A aperçu</span>
         <span className="status-sep" aria-hidden="true" />
         <span>DST · PES</span>
         <span className="status-sep" aria-hidden="true" />

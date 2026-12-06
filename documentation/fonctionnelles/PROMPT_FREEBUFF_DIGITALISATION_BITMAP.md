@@ -1,3 +1,5 @@
+> ⚠️ SUPERSEDED le 06/12/2026 par `PROMPT_FREEBUFF_DIGITALISATION_BITMAP_V2.md` (diagnostic bitmap : l’affectation par boîte englobante réutilisée ici est le maillon fautif pour le raster). Ne pas exécuter ce prompt.
+
 Tu travailles dans C:\DEV\projet_broderie. Le backend Rust et le frontend web sont en place (MVP livré et vérifié). Cette tranche ajoute la digitalisation d’images bitmap (PNG, JPG) — backlog BL-502, exigence SF-03.1 de la spec fonctionnelle.
 
 Lis d’abord :

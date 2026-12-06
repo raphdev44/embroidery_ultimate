@@ -170,7 +170,7 @@ export default function ContextRail({
               </>
             ) : (
               <p className="rail-note">
-                Importez un SVG ou chargez la démonstration pour remplir le plan de broderie.
+                Importez un SVG ou une image, ou chargez la démonstration pour remplir le plan de broderie.
               </p>
             )}
           </details>

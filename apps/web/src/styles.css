@@ -158,6 +158,33 @@ button:disabled {
   margin-bottom: 10px;
 }
 
+.bitmap-settings {
+  margin: 10px 0 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #faf8f1;
+}
+
+.bitmap-settings .hint {
+  margin: 0 0 10px;
+}
+
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.field-grid .field {
+  font-size: 12px;
+}
+
+.field-grid input,
+.field-grid select {
+  width: 100%;
+}
+
 .dropzone {
   border: 2px dashed var(--line);
   border-radius: 10px;
@@ -335,7 +362,8 @@ button:disabled {
   right: 10px;
   top: 8px;
   display: flex;
-  gap: 10px;
+  gap: 6px 10px;
+  max-width: min(340px, calc(100% - 20px));
   font-size: 11px;
   color: var(--muted);
   background: rgba(255, 255, 255, 0.9);
@@ -1014,18 +1042,11 @@ body::before {
 }
 
 .app-glyph {
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-  display: grid;
-  place-items: center;
-  border-radius: 9px;
-  color: #fff;
-  font-size: 15px;
-  background: linear-gradient(145deg, #c86a41, #93401f);
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.45) inset,
-    0 8px 16px -8px rgba(147, 64, 31, 0.75);
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  display: block;
+  object-fit: contain;
 }
 
 .titlebar-titles {
@@ -1754,6 +1775,73 @@ body::before {
   color: var(--accent);
   background: rgba(179, 84, 47, 0.09);
   border-color: rgba(179, 84, 47, 0.26);
+}
+
+.canvas-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+/* Switch segmenté Rapide | Réaliste, présent sur chaque écran à motif. */
+.canvas-modes {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 999px;
+  border: 1px solid rgba(109, 88, 68, 0.18);
+  background: rgba(255, 255, 255, 0.5);
+  backdrop-filter: blur(8px);
+}
+
+.canvas-modes .canvas-mode {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.canvas-modes .canvas-mode:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.canvas-modes .canvas-mode[aria-checked="true"] {
+  color: #fff;
+  background: linear-gradient(145deg, #c4683f, #a24927);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.3) inset,
+    0 6px 12px -8px rgba(162, 73, 39, 0.9);
+}
+
+.canvas-modes .canvas-mode:focus-visible,
+.canvas-toggle:focus-visible {
+  outline: 2px solid rgba(179, 84, 47, 0.55);
+  outline-offset: 2px;
+}
+
+.legend-note {
+  font-style: italic;
+  opacity: 0.85;
+}
+
+/* Miniature de l'écran Export : même canvas, même switch, hauteur réduite. */
+.canvas-frame.compact .pattern-canvas {
+  height: 210px;
+}
+
+.canvas-frame.compact .canvas-hint {
+  display: none;
+}
+
+.export-preview {
+  margin-bottom: 10px;
 }
 
 .grid-glyph {

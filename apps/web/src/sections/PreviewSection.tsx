@@ -3,17 +3,26 @@ import { useEffect } from "react";
 import PatternCanvas from "./PatternCanvas";
 import Section from "./Section";
 import { advance, nextIndex, progress, type SimulationState } from "../simulation";
-import type { HoopView } from "../state";
+import type { HoopView, PreviewMode } from "../state";
 import type { MotifPayload } from "../types";
 
 interface Props {
   payload: MotifPayload | null;
   hoop: HoopView;
+  previewMode: PreviewMode;
+  onPreviewModeChange: (mode: PreviewMode) => void;
   simulation: SimulationState;
   onSimulation: (state: SimulationState) => void;
 }
 
-export default function PreviewSection({ payload, hoop, simulation, onSimulation }: Props) {
+export default function PreviewSection({
+  payload,
+  hoop,
+  previewMode,
+  onPreviewModeChange,
+  simulation,
+  onSimulation,
+}: Props) {
   const total = payload?.motif.stitches.length ?? 0;
 
   // Lecture : avance selon la vitesse, s'arrête à la fin.
@@ -41,7 +50,7 @@ export default function PreviewSection({ payload, hoop, simulation, onSimulation
     <Section
       number={6}
       title="Aperçu & simulation"
-      hint="Rendu sur le fond du tissu choisi, lecture point à point à vitesse réglable."
+      hint="Tissu du preset en aperçu réaliste, lecture point à point à vitesse réglable."
       collapsible={false}
       fill
     >
@@ -49,7 +58,10 @@ export default function PreviewSection({ payload, hoop, simulation, onSimulation
         motif={payload?.motif ?? null}
         hoop={hoop}
         visibleCount={simulation.index}
-        background="#e9dcc3"
+        assignment={payload?.assignment}
+        fabric={payload?.fabric}
+        previewMode={previewMode}
+        onPreviewModeChange={onPreviewModeChange}
         ariaLabel="Simulation de la broderie sur le tissu"
       />
 

@@ -1,9 +1,13 @@
+import PatternCanvas from "./PatternCanvas";
 import Section from "./Section";
-import { availableFormats, canExport, exportDisabledReason } from "../state";
+import { availableFormats, canExport, exportDisabledReason, type HoopView, type PreviewMode } from "../state";
 import type { ExportFormat, MotifPayload } from "../types";
 
 interface Props {
   payload: MotifPayload | null;
+  hoop: HoopView;
+  previewMode: PreviewMode;
+  onPreviewModeChange: (mode: PreviewMode) => void;
   busy: boolean;
   format: ExportFormat;
   message: string | null;
@@ -15,6 +19,9 @@ interface Props {
 
 export default function ExportSection({
   payload,
+  hoop,
+  previewMode,
+  onPreviewModeChange,
   busy,
   format,
   message,
@@ -33,6 +40,19 @@ export default function ExportSection({
       title="Export"
       hint="L'export n'est proposé que si un motif existe et qu'aucune alerte bloquante ne subsiste."
     >
+      <div className="export-preview">
+        <PatternCanvas
+          motif={payload?.motif ?? null}
+          hoop={hoop}
+          assignment={payload?.assignment}
+          fabric={payload?.fabric}
+          previewMode={previewMode}
+          onPreviewModeChange={onPreviewModeChange}
+          compact
+          ariaLabel="Aperçu final du motif avant téléchargement"
+        />
+      </div>
+
       {formats.length > 1 ? (
         <div className="field">
           <label htmlFor="export-format">Format</label>

@@ -23,7 +23,7 @@ export default function ArtworkSection({ artwork, error, onFile, onClear }: Prop
     <Section
       number={1}
       title="Artwork"
-      hint="Glissez un fichier ou choisissez-le. Le SVG est brodé ; PNG et JPEG sont seulement prévisualisés pour l'instant."
+      hint="Glissez un fichier ou choisissez-le. Le SVG et les images PNG/JPEG sont convertis en broderie."
     >
       <div
         className={`dropzone${dragging ? " dragging" : ""}`}
@@ -70,7 +70,7 @@ export default function ArtworkSection({ artwork, error, onFile, onClear }: Prop
             <p className="hint">
               {artwork.kind === "svg"
                 ? "SVG prêt à être généré."
-                : "Image d'aperçu : la génération depuis une photo arrive plus tard (réponse 422 en attendant)."}
+                : "Image prête à être générée : réglez la palette, la largeur et la simplification dans Génération."}
             </p>
             <button type="button" className="link" onClick={onClear}>
               Retirer l'artwork

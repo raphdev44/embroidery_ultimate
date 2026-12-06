@@ -40,6 +40,10 @@ pub struct FabricProfile {
     pub stabilizer: &'static str,
     pub stabilizer_reason: &'static str,
     pub needle: &'static str,
+    /// Couleur du tissu dans l'aperçu réaliste (hex sRGB), purement visuelle.
+    pub preview_color: &'static str,
+    /// Pas de la trame tissée de l'aperçu réaliste, en millimètres.
+    pub weave_pitch_mm: f64,
 }
 
 /// Profil de cadre standard de la Pfaff creative expression 750.
@@ -292,6 +296,8 @@ pub const COTON: FabricProfile = FabricProfile {
     stabilizer: "Découd-vite (tear-away) moyen",
     stabilizer_reason: "Tissu stable : un stabilisateur arrachable suffit à éviter la traction.",
     needle: "Aiguille 75/11 universelle",
+    preview_color: "#f3ecdd",
+    weave_pitch_mm: 0.5,
 };
 
 pub const JERSEY: FabricProfile = FabricProfile {
@@ -304,6 +310,8 @@ pub const JERSEY: FabricProfile = FabricProfile {
     stabilizer: "Cut-away extensible (cousu)",
     stabilizer_reason: "Le jersey se déforme : il faut une sous-couche tatami et un stabilisateur qui reste en place.",
     needle: "Aiguille 75/11 stretch (balle)",
+    preview_color: "#e9e2d2",
+    weave_pitch_mm: 0.42,
 };
 
 pub const DENIM: FabricProfile = FabricProfile {
@@ -316,6 +324,8 @@ pub const DENIM: FabricProfile = FabricProfile {
     stabilizer: "Découd-vite lourd + aiguille 90/14",
     stabilizer_reason: "L'épaisseur du denim exige un stabilisateur ferme et une aiguille renforcée.",
     needle: "Aiguille 90/14 jean",
+    preview_color: "#66788f",
+    weave_pitch_mm: 0.35,
 };
 
 /// Profils proposés à l'interface. Les quatorze cadres de la Pfaff creative

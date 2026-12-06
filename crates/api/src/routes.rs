@@ -7,7 +7,12 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use broderie_engine::assign::{Assignment, assign_artwork};
-use broderie_engine::compose::assemble;
+use broderie_engine::assign_bitmap::assign_bitmap;
+use broderie_engine::bitmap::{
+    BackgroundMode, BackgroundScope, BitmapOptions, DEFAULT_MIN_AREA_MM2, parse_bitmap,
+    parse_hex_color,
+};
+use broderie_engine::compose::{assemble, assemble_sequenced};
 use broderie_engine::correct::{add_missing_underlay, split_long_stitches};
 use broderie_engine::demo::demo_motif;
 use broderie_engine::document::{CompositeElement, compose};
@@ -25,6 +30,9 @@ use broderie_engine::quality::{QualityReport, evaluate};
 use broderie_engine::svg::parse_svg;
 
 use crate::error::ApiError;
+
+/// Limite d'upload d'un artwork, avant tout décodage.
+const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
 
 /// Réponse commune à la génération, la démo et la correction.
 #[derive(Debug, Clone, Serialize)]
@@ -129,10 +137,133 @@ fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn parse_optional_u32(name: &str, value: &str, default: u32) -> Result<u32, ApiError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(default);
+    }
+    value.parse::<u32>().map_err(|_| {
+        ApiError::unprocessable(format!(
+            "Paramètre « {name} » invalide : saisissez un nombre entier."
+        ))
+    })
+}
+
+fn parse_optional_f64(name: &str, value: &str, default: f64) -> Result<f64, ApiError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(default);
+    }
+    value.replace(',', ".").parse::<f64>().map_err(|_| {
+        ApiError::unprocessable(format!(
+            "Paramètre « {name} » invalide : saisissez un nombre."
+        ))
+    })
+}
+
+fn bitmap_options(
+    max_colors: &str,
+    target_width_mm: &str,
+    simplify_mm: &str,
+    satin_limit_mm: &str,
+    background_mode: &str,
+    background_color: &str,
+    background_tolerance: &str,
+    background_scope: &str,
+    exclude_colors: &[String],
+) -> Result<BitmapOptions, ApiError> {
+    let defaults = BitmapOptions::default();
+    let background_mode = if background_mode.trim().is_empty() {
+        defaults.background_mode
+    } else {
+        BackgroundMode::parse(background_mode).ok_or_else(|| {
+            ApiError::unprocessable(format!(
+                "Paramètre « background_mode » invalide : « {} » (valeurs acceptées : none, auto_borders, color).",
+                background_mode.trim()
+            ))
+        })?
+    };
+    let background_color = if background_color.trim().is_empty() {
+        None
+    } else {
+        Some(parse_hex_color(background_color).ok_or_else(|| {
+            ApiError::unprocessable(format!(
+                "Couleur de fond invalide : « {} » (format attendu #rrggbb).",
+                background_color.trim()
+            ))
+        })?)
+    };
+    if background_mode == BackgroundMode::Color && background_color.is_none() {
+        return Err(ApiError::unprocessable(
+            "Le mode de fond « color » exige une couleur de fond au format #rrggbb.",
+        ));
+    }
+    let background_scope = if background_scope.trim().is_empty() {
+        defaults.background_scope
+    } else {
+        BackgroundScope::parse(background_scope).ok_or_else(|| {
+            ApiError::unprocessable(format!(
+                "Paramètre « background_scope » invalide : « {} » (valeurs acceptées : connected, all).",
+                background_scope.trim()
+            ))
+        })?
+    };
+    let mut excluded = Vec::new();
+    for raw in exclude_colors {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let color = parse_hex_color(trimmed).ok_or_else(|| {
+                ApiError::unprocessable(format!(
+                    "Couleur exclue invalide : « {trimmed} » (format attendu #rrggbb)."
+                ))
+            })?;
+            excluded.push(color);
+        }
+    }
+    let options = BitmapOptions {
+        max_colors: parse_optional_u32("max_colors", max_colors, defaults.max_colors)?,
+        target_width_mm: parse_optional_f64(
+            "target_width_mm",
+            target_width_mm,
+            defaults.target_width_mm,
+        )?,
+        simplify_mm: parse_optional_f64("simplify_mm", simplify_mm, defaults.simplify_mm)?,
+        min_area_mm2: DEFAULT_MIN_AREA_MM2,
+        satin_limit_mm: parse_optional_f64(
+            "satin_limit_mm",
+            satin_limit_mm,
+            defaults.satin_limit_mm,
+        )?,
+        background_mode,
+        background_color,
+        background_tolerance: parse_optional_f64(
+            "background_tolerance",
+            background_tolerance,
+            defaults.background_tolerance,
+        )?,
+        background_scope,
+        exclude_colors: excluded,
+    };
+    options.validate().map_err(ApiError::unprocessable)?;
+    Ok(options)
+}
+
 pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayload>, ApiError> {
     let mut artwork: Option<Vec<u8>> = None;
     let mut machine_id = String::new();
     let mut fabric_id = String::new();
+    let mut max_colors = String::new();
+    let mut target_width_mm = String::new();
+    let mut simplify_mm = String::new();
+    let mut satin_limit_mm = String::new();
+    let mut background_mode = String::new();
+    let mut background_color = String::new();
+    let mut background_tolerance = String::new();
+    let mut background_scope = String::new();
+    let mut exclude_colors: Vec<String> = Vec::new();
 
     while let Some(field) = multipart
         .next_field()
@@ -154,36 +285,52 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
             "fabric_id" => {
                 fabric_id = field.text().await.unwrap_or_default();
             }
+            "max_colors" => {
+                max_colors = field.text().await.unwrap_or_default();
+            }
+            "target_width_mm" => {
+                target_width_mm = field.text().await.unwrap_or_default();
+            }
+            "simplify_mm" => {
+                simplify_mm = field.text().await.unwrap_or_default();
+            }
+            "satin_limit_mm" => {
+                satin_limit_mm = field.text().await.unwrap_or_default();
+            }
+            "background_mode" => {
+                background_mode = field.text().await.unwrap_or_default();
+            }
+            "background_color" => {
+                background_color = field.text().await.unwrap_or_default();
+            }
+            "background_tolerance" => {
+                background_tolerance = field.text().await.unwrap_or_default();
+            }
+            "background_scope" => {
+                background_scope = field.text().await.unwrap_or_default();
+            }
+            "exclude_colors" => {
+                exclude_colors.push(field.text().await.unwrap_or_default());
+            }
             _ => {}
         }
     }
 
     let bytes = artwork.ok_or_else(|| {
         ApiError::bad_request(
-            "Aucun artwork reçu : joignez un fichier SVG dans le champ « artwork ».",
+            "Aucun artwork reçu : joignez un fichier SVG ou une image PNG/JPEG dans le champ « artwork ».",
         )
     })?;
 
-    if let Some(kind) = sniff_image(&bytes) {
+    if bytes.len() > MAX_ARTWORK_BYTES {
         return Err(ApiError::unprocessable(format!(
-            "La génération à partir d'une photo ({kind}) arrive plus tard : \
-             l'aperçu est disponible, mais la broderie n'est générée que depuis un SVG."
+            "Fichier trop volumineux : la limite est de {} Mo pour un artwork.",
+            MAX_ARTWORK_BYTES / (1024 * 1024)
         )));
     }
     if bytes.is_empty() {
         return Err(ApiError::unprocessable(
-            "Le fichier reçu est vide : importez un SVG contenant au moins une forme.",
-        ));
-    }
-
-    let text = String::from_utf8(bytes).map_err(|_| {
-        ApiError::unprocessable(
-            "Format d'artwork non reconnu : envoyez un SVG (les PNG/JPEG ne sont pas générés).",
-        )
-    })?;
-    if !text.trim_start().starts_with('<') {
-        return Err(ApiError::unprocessable(
-            "Format d'artwork non reconnu : envoyez un SVG (les PNG/JPEG ne sont pas générés).",
+            "Le fichier reçu est vide : importez un SVG ou une image PNG/JPEG.",
         ));
     }
 
@@ -200,6 +347,62 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
         find_fabric(fabric_id.trim())
             .ok_or_else(|| ApiError::unprocessable(format!("Tissu inconnu : « {fabric_id} ».")))?
     };
+    let options = bitmap_options(
+        &max_colors,
+        &target_width_mm,
+        &simplify_mm,
+        &satin_limit_mm,
+        &background_mode,
+        &background_color,
+        &background_tolerance,
+        &background_scope,
+        &exclude_colors,
+    )?;
+
+    if sniff_image(&bytes).is_some() {
+        let bitmap = parse_bitmap(&bytes, &options).map_err(ApiError::unprocessable)?;
+        let mut warnings = bitmap.warnings.clone();
+        if bitmap.components.is_empty() {
+            return Err(ApiError::unprocessable(
+                "Aucune zone exploitable dans cette image : essayez une image plus contrastée.",
+            ));
+        }
+
+        let generated = assign_bitmap(&bitmap, fabric, &mut warnings, options.satin_limit_mm);
+        if generated.objects.is_empty() {
+            return Err(ApiError::unprocessable(
+                "Les zones de cette image sont trop petites ou vides pour être brodées.",
+            ));
+        }
+
+        // Les objets sont déjà ordonnés par passes (satin → fill → contour) :
+        // on conserve cet ordre et on n'ajoute que les connecteurs.
+        let motif = assemble_sequenced("Artwork importé", &generated.objects, generated.area_mm2);
+        if motif.stitches.is_empty() {
+            return Err(ApiError::unprocessable(
+                "La génération n'a produit aucun point : essayez une image plus simple.",
+            ));
+        }
+
+        return Ok(Json(payload(
+            motif,
+            machine,
+            fabric,
+            warnings,
+            generated.assignment,
+        )));
+    }
+
+    let text = String::from_utf8(bytes).map_err(|_| {
+        ApiError::unprocessable(
+            "Format d'artwork non reconnu : importez un SVG ou une image PNG/JPEG.",
+        )
+    })?;
+    if !text.trim_start().starts_with('<') {
+        return Err(ApiError::unprocessable(
+            "Format d'artwork non reconnu : importez un SVG ou une image PNG/JPEG.",
+        ));
+    }
 
     let svg = parse_svg(&text).map_err(ApiError::unprocessable)?;
     let mut warnings = svg.warnings.clone();
@@ -212,14 +415,14 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
     let generated = assign_artwork(&svg.shapes, fabric, &mut warnings);
     if generated.objects.is_empty() {
         return Err(ApiError::unprocessable(
-            "Les formes de ce SVG sont trop petites ou vides pour être brodées.",
+            "Les formes de cet artwork sont trop petites ou vides pour être brodées.",
         ));
     }
 
     let motif = assemble("Artwork importé", &generated.objects, generated.area_mm2);
     if motif.stitches.is_empty() {
         return Err(ApiError::unprocessable(
-            "La génération n'a produit aucun point : essayez un SVG plus simple.",
+            "La génération n'a produit aucun point : essayez un artwork plus simple.",
         ));
     }
 

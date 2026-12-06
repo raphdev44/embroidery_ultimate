@@ -1,13 +1,24 @@
 import Section from "./Section";
+import {
+  BITMAP_BACKGROUND_MODES,
+  BITMAP_BACKGROUND_SCOPES,
+  BITMAP_LIMITS,
+  BITMAP_SIMPLIFY_OPTIONS,
+  normalizeBitmapSettings,
+  type BitmapSettings,
+} from "../state";
 import type { MotifPayload } from "../types";
 
 interface Props {
   loading: boolean;
   canGenerate: boolean;
+  isRaster: boolean;
+  bitmapSettings: BitmapSettings;
   error: string | null;
   info: string | null;
   warnings: string[];
   payload: MotifPayload | null;
+  onBitmapSettings: (settings: BitmapSettings) => void;
   onGenerate: () => void;
   onDemo: () => void;
 }
@@ -15,10 +26,13 @@ interface Props {
 export default function GenerateSection({
   loading,
   canGenerate,
+  isRaster,
+  bitmapSettings,
   error,
   info,
   warnings,
   payload,
+  onBitmapSettings,
   onGenerate,
   onDemo,
 }: Props) {
@@ -28,6 +42,165 @@ export default function GenerateSection({
       title="Génération"
       hint="Le serveur convertit l'artwork en points, avec les presets choisis."
     >
+      {isRaster ? (
+        <div className="bitmap-settings">
+          <p className="hint">
+            Réglages de l'image : la palette est réduite en CIELAB, le fond peut être
+            retiré par couleur, puis les contours sont simplifiés. Toute la génération
+            passe par /api/generate.
+          </p>
+          <div className="field-grid">
+            <label className="field">
+              <span>Nombre de couleurs</span>
+              <input
+                type="number"
+                min={BITMAP_LIMITS.maxColors.min}
+                max={BITMAP_LIMITS.maxColors.max}
+                step={1}
+                value={bitmapSettings.maxColors}
+                onChange={(event) =>
+                  onBitmapSettings(
+                    normalizeBitmapSettings({
+                      ...bitmapSettings,
+                      maxColors: Number(event.target.value),
+                    }),
+                  )
+                }
+              />
+            </label>
+            <label className="field">
+              <span>Largeur cible (mm)</span>
+              <input
+                type="number"
+                min={BITMAP_LIMITS.targetWidthMm.min}
+                max={BITMAP_LIMITS.targetWidthMm.max}
+                step={1}
+                value={bitmapSettings.targetWidthMm}
+                onChange={(event) =>
+                  onBitmapSettings(
+                    normalizeBitmapSettings({
+                      ...bitmapSettings,
+                      targetWidthMm: Number(event.target.value),
+                    }),
+                  )
+                }
+              />
+            </label>
+            <label className="field">
+              <span>Simplification</span>
+              <select
+                value={bitmapSettings.simplifyMm}
+                onChange={(event) =>
+                  onBitmapSettings(
+                    normalizeBitmapSettings({
+                      ...bitmapSettings,
+                      simplifyMm: Number(event.target.value),
+                    }),
+                  )
+                }
+              >
+                {BITMAP_SIMPLIFY_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>Fond</span>
+              <select
+                value={bitmapSettings.backgroundMode}
+                onChange={(event) =>
+                  onBitmapSettings(
+                    normalizeBitmapSettings({
+                      ...bitmapSettings,
+                      backgroundMode: event.target.value as BitmapSettings["backgroundMode"],
+                    }),
+                  )
+                }
+              >
+                {BITMAP_BACKGROUND_MODES.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {bitmapSettings.backgroundMode === "color" ? (
+              <label className="field">
+                <span>Couleur du fond</span>
+                <input
+                  type="color"
+                  value={bitmapSettings.backgroundColor}
+                  onChange={(event) =>
+                    onBitmapSettings(
+                      normalizeBitmapSettings({
+                        ...bitmapSettings,
+                        backgroundColor: event.target.value,
+                      }),
+                    )
+                  }
+                />
+              </label>
+            ) : null}
+            <label className="field">
+              <span>Tolérance du fond (0–60)</span>
+              <input
+                type="number"
+                min={BITMAP_LIMITS.backgroundTolerance.min}
+                max={BITMAP_LIMITS.backgroundTolerance.max}
+                step={1}
+                value={bitmapSettings.backgroundTolerance}
+                onChange={(event) =>
+                  onBitmapSettings(
+                    normalizeBitmapSettings({
+                      ...bitmapSettings,
+                      backgroundTolerance: Number(event.target.value),
+                    }),
+                  )
+                }
+              />
+            </label>
+            <label className="field">
+              <span>Portée du fond</span>
+              <select
+                value={bitmapSettings.backgroundScope}
+                onChange={(event) =>
+                  onBitmapSettings(
+                    normalizeBitmapSettings({
+                      ...bitmapSettings,
+                      backgroundScope: event.target.value as BitmapSettings["backgroundScope"],
+                    }),
+                  )
+                }
+              >
+                {BITMAP_BACKGROUND_SCOPES.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>Couleurs exclues (#rrggbb, virgules)</span>
+              <input
+                type="text"
+                placeholder="#ddaacc, #336699"
+                value={bitmapSettings.excludeColors}
+                onChange={(event) =>
+                  onBitmapSettings(
+                    normalizeBitmapSettings({
+                      ...bitmapSettings,
+                      excludeColors: event.target.value,
+                    }),
+                  )
+                }
+              />
+            </label>
+          </div>
+        </div>
+      ) : null}
+
       <div className="actions">
         <button
           type="button"

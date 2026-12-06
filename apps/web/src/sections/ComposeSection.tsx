@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import PatternCanvas from "./PatternCanvas";
-import type { HoopView } from "../state";
+import type { HoopView, PreviewMode } from "../state";
 import {
   MAX_COLORS,
   addElement,
@@ -26,6 +26,8 @@ interface Props {
   onChange: (elements: ComposeElement[]) => void;
   payload: MotifPayload | null;
   hoop: HoopView;
+  previewMode: PreviewMode;
+  onPreviewModeChange: (mode: PreviewMode) => void;
   busy: boolean;
   error: string | null;
   canAddCurrentMotif: boolean;
@@ -281,6 +283,8 @@ export default function ComposeSection({
   onChange,
   payload,
   hoop,
+  previewMode,
+  onPreviewModeChange,
   busy,
   error,
   canAddCurrentMotif,
@@ -355,6 +359,10 @@ export default function ComposeSection({
         <PatternCanvas
           motif={payload?.motif ?? null}
           hoop={hoop}
+          assignment={payload?.assignment}
+          fabric={payload?.fabric}
+          previewMode={previewMode}
+          onPreviewModeChange={onPreviewModeChange}
           ariaLabel="Aperçu de la composition assemblée"
         />
         <div className="stage-caption">

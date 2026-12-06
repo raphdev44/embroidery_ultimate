@@ -1,5 +1,6 @@
 //! Tests des endpoints (sans serveur : appel direct du routeur Axum).
 
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use axum::Router;
@@ -7,6 +8,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use broderie_api::app;
 use http_body_util::BodyExt;
+use image::{ImageFormat, Rgba, RgbaImage};
 use tower::ServiceExt;
 
 fn router() -> Router {
@@ -58,10 +60,57 @@ fn multipart_body(parts: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
     (boundary.to_string(), body)
 }
 
+async fn post_multipart(parts: &[(&str, Option<&str>, &[u8])]) -> axum::response::Response {
+    let (boundary, body) = multipart_body(parts);
+    router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/generate")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
 const SVG_SIMPLE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg">
   <rect x="0" y="0" width="40" height="20" fill="#ff0000"/>
   <path d="M0 30 L40 30" stroke="#0000ff" fill="none"/>
 </svg>"##;
+
+fn bitmap_fixture() -> RgbaImage {
+    let mut image = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 0]));
+    for y in 10..90 {
+        for x in 10..45 {
+            image.put_pixel(x, y, Rgba([220, 40, 60, 255]));
+        }
+        for x in 55..90 {
+            image.put_pixel(x, y, Rgba([30, 80, 180, 255]));
+        }
+    }
+    image
+}
+
+fn png_fixture() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bitmap_fixture()
+        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+        .expect("PNG de test");
+    bytes
+}
+
+fn jpeg_fixture() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(bitmap_fixture())
+        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+        .expect("JPEG de test");
+    bytes
+}
 
 #[tokio::test]
 async fn health_repond_ok() {
@@ -163,33 +212,135 @@ async fn generate_svg_donne_deux_couleurs() {
 }
 
 #[tokio::test]
-async fn generate_png_refuse_en_422_francais() {
+async fn generate_png_donne_un_motif() {
+    let png = png_fixture();
+    let response = post_multipart(&[
+        ("artwork", Some("logo.png"), &png),
+        (
+            "machine_id",
+            None,
+            b"pfaff_creative_expression_750_120_square",
+        ),
+        ("fabric_id", None, b"coton"),
+        ("max_colors", None, b"4"),
+        ("target_width_mm", None, b"60"),
+        ("simplify_mm", None, b"0.4"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["indicators"]["total_points"].as_u64().unwrap() > 0);
+    assert!(body["indicators"]["color_count"].as_u64().unwrap() <= 4);
+    assert_eq!(body["quality"]["results"].as_array().unwrap().len(), 11);
+    assert!(!body["assignment"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn generate_jpeg_donne_un_motif() {
+    let jpeg = jpeg_fixture();
+    let response = post_multipart(&[
+        ("artwork", Some("logo.jpg"), &jpeg),
+        (
+            "machine_id",
+            None,
+            b"pfaff_creative_expression_750_120_square",
+        ),
+        ("fabric_id", None, b"coton"),
+        ("target_width_mm", None, b"60"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["indicators"]["total_points"].as_u64().unwrap() > 0);
+    assert_eq!(body["quality"]["results"].as_array().unwrap().len(), 11);
+}
+
+#[tokio::test]
+async fn generate_png_corrompu_refuse_en_422_francais() {
     let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0];
-    let (boundary, body) = multipart_body(&[
+    let response = post_multipart(&[
         ("artwork", Some("photo.png"), &png),
         ("machine_id", None, b"pfaff_creative_expression_750"),
         ("fabric_id", None, b"coton"),
-    ]);
-    let response = router()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/generate")
-                .header(
-                    "content-type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    ])
+    .await;
     let (status, body) = json_response(response).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let message = body["message"].as_str().unwrap();
-    assert!(message.contains("photo"), "{message}");
-    assert!(message.contains("SVG"), "{message}");
-    assert!(message.contains("plus tard"), "{message}");
+    assert!(
+        message.contains("illisible") || message.contains("corrompue"),
+        "{message}"
+    );
+    assert!(!message.contains("plus tard"), "{message}");
+}
+
+#[tokio::test]
+async fn generate_max_colors_hors_bornes_refuse_en_422() {
+    let png = png_fixture();
+    let response = post_multipart(&[
+        ("artwork", Some("logo.png"), &png),
+        (
+            "machine_id",
+            None,
+            b"pfaff_creative_expression_750_120_square",
+        ),
+        ("fabric_id", None, b"coton"),
+        ("max_colors", None, b"99"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("couleurs"), "{message}");
+    assert!(message.contains("16"), "{message}");
+}
+
+#[tokio::test]
+async fn generate_hors_cadre_reste_genere_puis_export_refuse() {
+    let png = png_fixture();
+    let response = post_multipart(&[
+        ("artwork", Some("logo.png"), &png),
+        (
+            "machine_id",
+            None,
+            b"pfaff_creative_expression_750_120_square",
+        ),
+        ("fabric_id", None, b"coton"),
+        ("target_width_mm", None, b"200"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["quality"]["blocking"], true);
+    let t9 = body["quality"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["id"] == "T9")
+        .expect("règle T9");
+    assert_eq!(t9["ok"], false);
+
+    let export = post_json(
+        "/api/export/dst",
+        serde_json::json!({
+            "motif": body["motif"],
+            "machine_id": "pfaff_creative_expression_750_120_square"
+        }),
+    )
+    .await;
+    let (status, body) = json_response(export).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["message"].as_str().unwrap().contains("Export refusé"));
+}
+
+#[tokio::test]
+async fn generate_artwork_trop_volumineux_refuse_avant_decodage() {
+    let mut bytes = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.resize(10 * 1024 * 1024 + 1, 0);
+    let response = post_multipart(&[("artwork", Some("trop.png"), &bytes)]).await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["message"].as_str().unwrap().contains("volumineux"));
 }
 
 #[tokio::test]
@@ -723,4 +874,108 @@ async fn edit_refuse_une_operation_inconnue() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+fn ring_png() -> Vec<u8> {
+    let mut image = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 0]));
+    for y in 0..200 {
+        for x in 0..200 {
+            let dx = x as f64 + 0.5 - 100.0;
+            let dy = y as f64 + 0.5 - 100.0;
+            let radius = dx.hypot(dy);
+            if radius < 60.0 {
+                image.put_pixel(x, y, Rgba([221, 170, 204, 255]));
+            } else if radius <= 80.0 {
+                image.put_pixel(x, y, Rgba([20, 40, 90, 255]));
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+        .expect("PNG de test");
+    bytes
+}
+
+#[tokio::test]
+async fn generate_png_retire_le_fond_interieur_explicite() {
+    let png = ring_png();
+    let response = post_multipart(&[
+        ("artwork", Some("anneau.png"), &png),
+        ("machine_id", None, b"pfaff_creative_expression_750"),
+        ("fabric_id", None, b"coton"),
+        ("target_width_mm", None, b"60"),
+        ("background_mode", None, b"color"),
+        ("background_color", None, b"#ddaacc"),
+        ("background_scope", None, b"all"),
+        ("background_tolerance", None, b"24"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["indicators"]["total_points"].as_u64().unwrap() > 0);
+    let assignment = body["assignment"].as_array().unwrap();
+    assert_eq!(assignment.len(), 1, "{assignment:?}");
+    assert!(
+        !assignment[0]["color"]
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case("#ddaacc"),
+        "le fond intérieur ne doit produire aucune zone : {assignment:?}"
+    );
+    assert_eq!(body["quality"]["results"].as_array().unwrap().len(), 11);
+}
+
+#[tokio::test]
+async fn generate_parametres_bitmap_invalides_refuses_en_422() {
+    let png = png_fixture();
+    let cases: Vec<(&str, &[u8], &str)> = vec![
+        ("background_mode", b"color", "couleur"),
+        ("background_color", b"bleu", "invalide"),
+        ("satin_limit_mm", b"20", "satin"),
+        ("exclude_colors", b"rouge", "exclue"),
+    ];
+    for (name, value, expected) in cases {
+        let response = post_multipart(&[
+            ("artwork", Some("logo.png"), &png),
+            (
+                "machine_id",
+                None,
+                b"pfaff_creative_expression_750_120_square",
+            ),
+            ("fabric_id", None, b"coton"),
+            (name, None, value),
+        ])
+        .await;
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name} : {body}");
+        let message = body["message"].as_str().unwrap_or("");
+        assert!(
+            message.to_lowercase().contains(expected),
+            "{name} → {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn generate_exclude_colors_retire_la_zone_visee() {
+    let png = png_fixture();
+    let response = post_multipart(&[
+        ("artwork", Some("logo.png"), &png),
+        (
+            "machine_id",
+            None,
+            b"pfaff_creative_expression_750_120_square",
+        ),
+        ("fabric_id", None, b"coton"),
+        ("target_width_mm", None, b"60"),
+        ("background_mode", None, b"none"),
+        ("exclude_colors", None, b"#dc283c"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let assignment = body["assignment"].as_array().unwrap();
+    assert_eq!(assignment.len(), 1, "{assignment:?}");
+    assert_eq!(body["indicators"]["color_count"], 1);
 }

@@ -148,11 +148,22 @@ pub fn sequence_objects(
     }
 
     let ordered = order_objects(objects, optimize);
+    sequence_ordered(&ordered, jump_threshold)
+}
+
+/// Ajoute les connecteurs entre objets **déjà ordonnés** (aucun regroupement).
+///
+/// Utilisé par l'affectation bitmap, qui impose l'ordre par passes
+/// satin → fill → contour à l'intérieur de chaque couleur.
+pub fn sequence_ordered(objects: &[StitchObject], jump_threshold: f64) -> Vec<Stitch> {
+    if objects.is_empty() {
+        return Vec::new();
+    }
     let mut result: Vec<Stitch> = Vec::new();
     let mut prev_color: Option<u32> = None;
     let mut prev_exit: Option<Point> = None;
 
-    for obj in &ordered {
+    for obj in objects {
         if Some(obj.color_index) != prev_color {
             prev_color = Some(obj.color_index);
             prev_exit = None;

@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import { advance, clampIndex, nextIndex, progress } from "./simulation";
 import {
+  BITMAP_SIMPLIFY_OPTIONS,
+  BITMAP_SETTINGS_DEFAULTS,
   DEFAULT_HOOP,
+  canGenerateArtwork,
+  normalizeBitmapSettings,
   availableFormats,
   canExport,
   hoopFor,
@@ -16,7 +20,24 @@ import {
   productionSheetHtml,
   optimizeSummary,
 } from "./state";
-import type { Motif, MotifPayload } from "./types";
+import {
+  DEFAULT_PREVIEW_MODE,
+  FABRIC_PREVIEW_FALLBACK,
+  PREVIEW_MODE_KEY,
+  fabricPreviewColor,
+  fabricWeavePitchMm,
+  lightenColor,
+  loadPreviewMode,
+  parsePreviewMode,
+  quickFabricColor,
+  savePreviewMode,
+  scaleBucket,
+  simulationCounts,
+  stitchColor,
+  togglePreviewMode,
+  type PreviewModeStorage,
+} from "./state";
+import type { Assignment, Motif, MotifPayload, Stitch } from "./types";
 
 function motif(): Motif {
   return {
@@ -173,6 +194,84 @@ describe("simulation", () => {
   });
 });
 
+describe("digitalisation bitmap", () => {
+  it("fournit les réglages par défaut", () => {
+    expect(BITMAP_SETTINGS_DEFAULTS).toEqual({
+      maxColors: 8,
+      targetWidthMm: 100,
+      simplifyMm: 0.4,
+      backgroundMode: "auto_borders",
+      backgroundColor: "#ffffff",
+      backgroundTolerance: 18,
+      backgroundScope: "connected",
+      excludeColors: "",
+    });
+    expect(BITMAP_SIMPLIFY_OPTIONS.map((option) => option.value)).toEqual([0.2, 0.4, 0.8]);
+  });
+
+  it("borne les réglages saisis", () => {
+    expect(
+      normalizeBitmapSettings({ maxColors: 99, targetWidthMm: 2, simplifyMm: 4 }),
+    ).toEqual({
+      maxColors: 16,
+      targetWidthMm: 20,
+      simplifyMm: 1.5,
+      backgroundMode: "auto_borders",
+      backgroundColor: "#ffffff",
+      backgroundTolerance: 18,
+      backgroundScope: "connected",
+      excludeColors: "",
+    });
+    expect(normalizeBitmapSettings({ maxColors: 4.6 })).toEqual({
+      maxColors: 5,
+      targetWidthMm: 100,
+      simplifyMm: 0.4,
+      backgroundMode: "auto_borders",
+      backgroundColor: "#ffffff",
+      backgroundTolerance: 18,
+      backgroundScope: "connected",
+      excludeColors: "",
+    });
+    expect(
+      normalizeBitmapSettings({
+        backgroundTolerance: 99,
+        backgroundMode: "color",
+        backgroundColor: "#ff8800",
+        backgroundScope: "all",
+        excludeColors: "  #ddaacc, #336699  ",
+      }),
+    ).toEqual({
+      maxColors: 8,
+      targetWidthMm: 100,
+      simplifyMm: 0.4,
+      backgroundMode: "color",
+      backgroundColor: "#ff8800",
+      backgroundTolerance: 60,
+      backgroundScope: "all",
+      excludeColors: "#ddaacc, #336699",
+    });
+    expect(
+      normalizeBitmapSettings({
+        backgroundMode: "invalide" as never,
+        backgroundScope: "nulle" as never,
+        backgroundColor: "rose",
+        backgroundTolerance: -10,
+      }),
+    ).toMatchObject({
+      backgroundMode: "auto_borders",
+      backgroundScope: "connected",
+      backgroundColor: "#ffffff",
+      backgroundTolerance: 0,
+    });
+  });
+
+  it("active la génération pour un SVG comme pour une image", () => {
+    expect(canGenerateArtwork(null)).toBe(false);
+    expect(canGenerateArtwork({ kind: "svg" })).toBe(true);
+    expect(canGenerateArtwork({ kind: "image" })).toBe(true);
+  });
+});
+
 describe("cadre", () => {
   it("a toujours un cadre 120 × 120 par défaut", () => {
     expect(hoopFor(null)).toEqual(DEFAULT_HOOP);
@@ -239,6 +338,133 @@ describe("résumé d'optimisation", () => {
       improved: false,
     });
     expect(summary).toContain("déjà optimal");
+  });
+});
+
+function memoryStorage(initial: string | null): PreviewModeStorage & { value: string | null } {
+  const store = {
+    value: initial,
+    getItem(key: string) {
+      return key === PREVIEW_MODE_KEY ? store.value : null;
+    },
+    setItem(key: string, value: string) {
+      if (key === PREVIEW_MODE_KEY) store.value = value;
+    },
+  };
+  return store;
+}
+
+function stitch(overrides: Partial<Stitch>): Stitch {
+  return { ...motif().stitches[0], stitch_type: "satin", ...overrides };
+}
+
+function assignment(colorIndex: number, color: string): Assignment {
+  return { element: "shape", stitch_type: "satin", color_index: colorIndex, color, reason: "" };
+}
+
+describe("mode d'aperçu", () => {
+  it("démarre en rapide quand rien n'est stocké", () => {
+    expect(DEFAULT_PREVIEW_MODE).toBe("quick");
+    expect(loadPreviewMode(memoryStorage(null))).toBe("quick");
+    expect(loadPreviewMode(null)).toBe("quick");
+    expect(loadPreviewMode(undefined)).toBe("quick");
+  });
+
+  it("relit la valeur valide et la persiste", () => {
+    const storage = memoryStorage("realistic");
+    expect(loadPreviewMode(storage)).toBe("realistic");
+    savePreviewMode("quick", storage);
+    expect(storage.value).toBe("quick");
+    expect(loadPreviewMode(storage)).toBe("quick");
+  });
+
+  it("retombe en rapide sur une valeur corrompue sans planter", () => {
+    expect(parsePreviewMode("ultra")).toBe("quick");
+    expect(parsePreviewMode("")).toBe("quick");
+    expect(parsePreviewMode(null)).toBe("quick");
+    expect(loadPreviewMode(memoryStorage(JSON.stringify({ mode: 1 })))).toBe("quick");
+  });
+
+  it("tolère un stockage indisponible", () => {
+    const broken: PreviewModeStorage = {
+      getItem() {
+        throw new Error("refusé");
+      },
+      setItem() {
+        throw new Error("refusé");
+      },
+    };
+    expect(loadPreviewMode(broken)).toBe("quick");
+    expect(() => savePreviewMode("realistic", broken)).not.toThrow();
+  });
+
+  it("bascule d'un mode à l'autre", () => {
+    expect(togglePreviewMode("quick")).toBe("realistic");
+    expect(togglePreviewMode("realistic")).toBe("quick");
+  });
+});
+
+describe("couleur d'un point", () => {
+  const threads = [assignment(0, "#123456"), assignment(1, "#abcdef")];
+
+  it("suit l'affectation en réaliste", () => {
+    expect(stitchColor(stitch({ color_index: 1 }), threads, "realistic")).toBe("#abcdef");
+  });
+
+  it("se replie sur la palette du type puis sur le noir", () => {
+    expect(stitchColor(stitch({ color_index: 7 }), threads, "realistic")).toBe("#c0392b");
+    expect(
+      stitchColor(
+        stitch({ color_index: 7, stitch_type: "trim" as Stitch["stitch_type"] }),
+        threads,
+        "realistic",
+      ),
+    ).toBe("#8a8a8a");
+    expect(stitchColor(stitch({ color_index: 7 }), [], "realistic")).toBe("#c0392b");
+  });
+
+  it("éclaircit la sous-couche en rapide et ignore l'affectation", () => {
+    expect(stitchColor(stitch({ color_index: 1 }), threads, "quick")).toBe("#c0392b");
+    expect(
+      stitchColor(stitch({ color_index: 1, underlayer: true }), threads, "quick"),
+    ).toBe("#dc928a");
+    expect(
+      stitchColor(stitch({ color_index: 1, underlayer: true }), threads, "realistic"),
+    ).toBe("#abcdef");
+  });
+
+  it("n'éclaircit que les couleurs hexadécimales", () => {
+    expect(lightenColor("#000000", 0.5)).toBe("#808080");
+    expect(lightenColor("rebeccapurple", 0.5)).toBe("rebeccapurple");
+  });
+});
+
+describe("progression de simulation selon le mode", () => {
+  it("tronque en rapide et conserve un fantôme en réaliste", () => {
+    expect(simulationCounts(30, 100, "quick")).toEqual({ solid: 30, ghost: 0 });
+    expect(simulationCounts(30, 100, "realistic")).toEqual({ solid: 30, ghost: 70 });
+    expect(simulationCounts(140, 100, "realistic")).toEqual({ solid: 100, ghost: 0 });
+    expect(simulationCounts(-5, 100, "quick")).toEqual({ solid: 0, ghost: 0 });
+    expect(simulationCounts(0, 0, "realistic")).toEqual({ solid: 0, ghost: 0 });
+  });
+});
+
+describe("tissu et échelle de l'aperçu", () => {
+  it("lit la couleur et le pas du preset avec replis", () => {
+    expect(fabricPreviewColor({ id: "denim" })).toBe("#66788f");
+    expect(fabricPreviewColor({ id: "denim", preview_color: "#010203" })).toBe("#010203");
+    expect(fabricPreviewColor(null)).toBe(FABRIC_PREVIEW_FALLBACK);
+    expect(fabricWeavePitchMm({ id: "denim" })).toBe(0.35);
+    expect(fabricWeavePitchMm({ id: "inconnu" })).toBe(0.5);
+    expect(fabricWeavePitchMm({ weave_pitch_mm: 0.8 })).toBe(0.8);
+    expect(quickFabricColor({ id: "coton" })).toBe(lightenColor("#f3ecdd", 0.2));
+  });
+
+  it("quantifie l'échelle en puissance de deux", () => {
+    expect(scaleBucket(3)).toBe(4);
+    expect(scaleBucket(4)).toBe(4);
+    expect(scaleBucket(0.3)).toBe(0.5);
+    expect(scaleBucket(Number.NaN)).toBe(1);
   });
 });
 

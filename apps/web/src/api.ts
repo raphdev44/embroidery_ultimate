@@ -2,6 +2,7 @@
 // vient des réponses du serveur.
 
 import { toWireElements } from "./composition";
+import type { BitmapSettings } from "./state";
 import type {
   ApiErrorBody,
   ComposeElement,
@@ -40,11 +41,33 @@ export function fetchDemo(): Promise<MotifPayload> {
   return getJson<MotifPayload>("/api/demo-motif");
 }
 
-export function generate(artwork: File, machineId: string, fabricId: string): Promise<MotifPayload> {
+export function generate(
+  artwork: File,
+  machineId: string,
+  fabricId: string,
+  bitmap: BitmapSettings,
+): Promise<MotifPayload> {
   const form = new FormData();
   form.append("artwork", artwork, artwork.name);
   form.append("machine_id", machineId);
   form.append("fabric_id", fabricId);
+  form.append("max_colors", String(bitmap.maxColors));
+  form.append("target_width_mm", String(bitmap.targetWidthMm));
+  form.append("simplify_mm", String(bitmap.simplifyMm));
+  form.append("background_mode", bitmap.backgroundMode);
+  if (bitmap.backgroundMode === "color") {
+    form.append("background_color", bitmap.backgroundColor);
+  }
+  form.append("background_tolerance", String(bitmap.backgroundTolerance));
+  form.append("background_scope", bitmap.backgroundScope);
+  const excludeColors = (bitmap.excludeColors ?? "")
+    .split(",")
+    .map((color) => color.trim())
+    .filter(Boolean)
+    .join(",");
+  if (excludeColors) {
+    form.append("exclude_colors", excludeColors);
+  }
   return fetch("/api/generate", { method: "POST", body: form }).then(async (response) => {
     if (!response.ok) {
       throw new Error(await readError(response));
