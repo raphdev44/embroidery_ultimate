@@ -28,8 +28,8 @@ def render(report: Report) -> str:
     lines.append("=" * 60)
     failed = 0
     for r in report.results:
-        badge = f"{_color(not r.ok)}[KO]{_color(False)}/{_color(r.ok)}[OK]{_color(False)}"
-        lines.append(f" {badge} T{r.test_id} — {r.label}")
+        badge = f"{_color(r.ok)}[{'OK' if r.ok else 'KO'}]{RESET}"
+        lines.append(f" {badge} {r.test_id} — {r.label}")
         if r.signal is not None:
             lines.append(f"   Signal    : {r.signal.observed}  (seuil: {r.signal.threshold})")
             if r.signal.detail:
@@ -39,12 +39,13 @@ def render(report: Report) -> str:
         if not r.ok:
             failed += 1
     lines.append("-" * 60)
-    lines.append(f" Résultat global : {'KO' if report.ok else 'OK'} ({len(report.results) - failed}/{len(report.results)} règles passées)")
+    lines.append(f" Résultat global : {'OK' if report.ok else 'KO'} ({len(report.results) - failed}/{len(report.results)} règles passées)")
     return "\n".join(lines)
 
 
 def r_signal_recommendation(r: TestResult) -> str:
-    # Recommandation par défaut basée sur le signal.
+    if r.ok:
+        return "Aucun ajustement requis (règle passée)."
     if r.signal is not None and r.signal.detail:
         return f"Vérifier / corriger : {r.signal.detail}"
-    return "Aucun ajustement requis (passée)."
+    return "Vérifier / corriger le motif."

@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Rust
+/target/
+/src-tauri/target/
+
+# Tauri (schémas générés par le CLI)
+/src-tauri/gen/schemas/
+
+# Frontend
+node_modules/
+dist/
+
+# Rapports générés par le testeur (sortie par défaut du CLI)
+/rapport_*.html
+/rapport_*.json
+/rapport_*.svg
+/rapports/
+
+# Artefacts locaux de vérification et lanceur Windows
+.cloud-attachments/
+pes_check.*
+/lib/*.png
+/Atelier de broderie.lnk

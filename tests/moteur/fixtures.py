@@ -24,8 +24,8 @@ def base_stitches(**over: float):
     """Construction rapide: stitch(x, y, length, ...)"""
     return [
         Stitch(0.0, 0.0, length=2.0, stitch_type=StitchType.RUN, color_index=0),
-        Stitch(3.0, 0.0, length=2.0, stitch_type=StitchType.RUN, color_index=0),
-        Stitch(6.0, 0.0, length=2.0, stitch_type=StitchType.RUN, color_index=0),
+        Stitch(2.0, 0.0, length=2.0, stitch_type=StitchType.RUN, color_index=0),
+        Stitch(4.0, 0.0, length=2.0, stitch_type=StitchType.RUN, color_index=0),
     ]
 
 
@@ -153,3 +153,46 @@ def t8_retour_arriere() -> Motif:
 
 def t8_sans_retour_arriere() -> Motif:
     return base_stitches()
+
+
+# --- T9 (Pfaff — taille) ----------------------------------------------------
+def t9_taille_ok() -> Motif:
+    """300 × 250 mm : dans la zone Grand Dream (360 × 350 mm)."""
+    return _mk("t9_taille_ok", base_stitches(), width=300.0, height=250.0, area=0.0)
+
+
+def t9_taille_trop_grande() -> Motif:
+    """400 × 400 mm : dépasse la zone maximale de la Pfaff 750."""
+    return _mk("t9_taille_trop_grande", base_stitches(), width=400.0, height=400.0, area=0.0)
+
+
+# --- T10 (Pfaff — longueur de point) ---------------------------------------
+def t10_point_trop_long_pfaff() -> Motif:
+    s = base_stitches()
+    s[1].length = 8.0  # > 6 mm, hors jump
+    return _mk("t10_point_trop_long_pfaff", s, 6.0, 6.0, 0.0)
+
+
+def t10_longueur_ok() -> Motif:
+    s = base_stitches()
+    s[1].length = 5.0  # <= 6 mm
+    return _mk("t10_longueur_ok", s, 6.0, 6.0, 0.0)
+
+
+# --- T11 (Pfaff — coupes et sauts longs) -----------------------------------
+def t11_trop_de_coupes() -> Motif:
+    s = [Stitch(0.0, 0.0, stitch_type=StitchType.TRIM, color_index=0) for _ in range(12)]
+    return _mk("t11_trop_de_coupes", s, 6.0, 6.0, 0.0)
+
+
+def t11_coupes_ok() -> Motif:
+    s = [Stitch(0.0, 0.0, stitch_type=StitchType.TRIM, color_index=0) for _ in range(2)]
+    return _mk("t11_coupes_ok", s, 6.0, 6.0, 0.0)
+
+
+def t11_sauts_longs() -> Motif:
+    s = [
+        Stitch(0.0, 0.0, length=6.0, stitch_type=StitchType.JUMP, jump=6.0, color_index=0)
+        for _ in range(12)
+    ]
+    return _mk("t11_sauts_longs", s, 6.0, 6.0, 0.0)

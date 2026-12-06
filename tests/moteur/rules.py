@@ -11,7 +11,21 @@ from __future__ import annotations
 import math
 from typing import Protocol
 
-from .model import Motif, Signal, Stitch, StitchType, TestResult
+from .model import (
+    Motif,
+    Signal,
+    Stitch,
+    StitchType,
+    TestResult,
+    is_underlay_fill,
+    not_applicable,
+)
+
+_METADATA_REASON = (
+    "Fichier de broderie importé : la séquence de points est connue, mais pas "
+    "la géométrie de conception (type d'objet, largeur, densité, sous-couche, "
+    "compensation)."
+)
 
 
 class TestRule(Protocol):
@@ -35,6 +49,14 @@ def _recommendation(test_id: str, observed: str, threshold: str) -> str:
 # ---------------------------------------------------------------------------
 def t1_longueur_point(motif: Motif) -> TestResult:
     """Longueur de point 0,5 – 12,1 mm."""
+    if not motif.metadata_complete:
+        return not_applicable(
+            "T1",
+            "Longueur de point",
+            "Le seuil bas de 0,5 mm est une règle de conception : sur un fichier "
+            "importé, les points courts (satin, détails) sont normaux. La limite "
+            "machine de 6 mm reste vérifiée par T10.",
+        )
     problems = []
     for i, s in enumerate(motif.stitches):
         if s.length < 0.5:
@@ -58,6 +80,8 @@ def t1_longueur_point(motif: Motif) -> TestResult:
 # ---------------------------------------------------------------------------
 def t2_largeur_satin(motif: Motif) -> TestResult:
     """Largeur de colonne satin 0,8 – 5 mm."""
+    if not motif.metadata_complete:
+        return not_applicable("T2", "Largeur de colonne satin", _METADATA_REASON)
     problems = []
     for i, s in enumerate(motif.stitches):
         if s.stitch_type is StitchType.SATIN and not (0.8 <= s.width <= 5.0):
@@ -79,9 +103,16 @@ def t2_largeur_satin(motif: Motif) -> TestResult:
 # ---------------------------------------------------------------------------
 def t3_densite_remplissage(motif: Motif) -> TestResult:
     """Densité du remplissage (tatami) 0,35 – 0,60 mm."""
+    if not motif.metadata_complete:
+        return not_applicable("T3", "Densité du remplissage (tatami)", _METADATA_REASON)
     problems = []
     for i, s in enumerate(motif.stitches):
-        if s.stitch_type is StitchType.FILL and not (0.35 <= s.density <= 0.60):
+        # La sous-couche tatami a son propre espacement (2-4 mm) : hors règle.
+        if (
+            s.stitch_type is StitchType.FILL
+            and not is_underlay_fill(s)
+            and not (0.35 <= s.density <= 0.60)
+        ):
             problems.append((i, s.density))
     if not problems:
         return TestResult(test_id="T3", label="Densité du remplissage", ok=True)
@@ -100,15 +131,20 @@ def t3_densite_remplissage(motif: Motif) -> TestResult:
 # ---------------------------------------------------------------------------
 def t4_sous_couche(motif: Motif) -> TestResult:
     """Sous-couche présente si ≥ 5 mm, sinon risque piqué/aplatissement."""
+    if not motif.metadata_complete:
+        return not_applicable("T4", "Sous-couche", _METADATA_REASON)
     problems = []
     for i, s in enumerate(motif.stitches):
+        # Seuls les points de couverture sont concernés (pas les jumps/connectors).
+        if not s.stitch_type.is_covering:
+            continue
         size = max(s.width, s.length)
         if size >= 5.0 and not s.underlayer:
-            problems.append((i, max(s.width, s.length), s.stitch_type))
+            problems.append((i, size, s))
     if not problems:
         return TestResult(test_id="T4", label="Sous-couche", ok=True)
-    obs = "; ".join(f"#{i+1} {max(s.width,s.length):.2f}mm {s.stitch_type.value}" for i, _, s in problems)
-    detail = " ".join(f"#{i+1} type={s.stitch_type.value} taille={max(s.width,s.length):.2f}mm (aucune sous-couche)" for _, _, s in problems)
+    obs = "; ".join(f"#{i+1} {size:.2f}mm {s.stitch_type.value}" for i, size, s in problems)
+    detail = " ".join(f"#{i+1} type={s.stitch_type.value} taille={size:.2f}mm (aucune sous-couche)" for i, size, s in problems)
     return TestResult(
         test_id="T4",
         label="Sous-couche",
@@ -129,16 +165,20 @@ def t5_saut_de_fil(motif: Motif) -> TestResult:
         if s.stitch_type is StitchType.JUMP and s.jump >= 12.1:
             problems.append((i, s.jump, "jump_long"))
 
-    # 2. Ecarts entre deux objets de la même couleur qui se suivent : si ≥ 2,0
+    # 2. Ecarts entre deux objets de la même couleur qui se suivent : si > 2,0
     #    mm et que l'on n'a pas de saut explicite, le fil est traîné (run). On
     #    signale le cas où un gap est traité comme un point, ce qui est un
     #    saut non maîtrisé.
-    for i in range(len(motif.stitches) - 1):
-        a, b = motif.stitches[i], motif.stitches[i + 1]
-        if a.color_index == b.color_index and a.stitch_type is StitchType.RUN:
-            gap = math.hypot(b.x - a.x, b.y - a.y)
-            if 2.0 <= gap < 12.1 and b.stitch_type is not StitchType.JUMP:
-                problems.append((i, gap, "gap_run_as_jump"))
+    # Sur un fichier importé, tous les STITCH sont des points réellement cousus :
+    # un écart de 2-12 mm entre deux points est une longueur de point (traitée
+    # par T1/T10), pas un saut implicite mal encodé.
+    if motif.metadata_complete:
+        for i in range(len(motif.stitches) - 1):
+            a, b = motif.stitches[i], motif.stitches[i + 1]
+            if a.color_index == b.color_index and a.stitch_type is StitchType.RUN:
+                gap = math.hypot(b.x - a.x, b.y - a.y)
+                if 2.0 < gap < 12.1 and b.stitch_type is not StitchType.JUMP:
+                    problems.append((i, gap, "gap_run_as_jump"))
 
     if not problems:
         return TestResult(test_id="T5", label="Saut de fil", ok=True)
@@ -157,6 +197,8 @@ def t5_saut_de_fil(motif: Motif) -> TestResult:
 # ---------------------------------------------------------------------------
 def t6_compensation_traction(motif: Motif) -> TestResult:
     """Compensation traction selon la largeur de colonne."""
+    if not motif.metadata_complete:
+        return not_applicable("T6", "Compensation traction", _METADATA_REASON)
     problems = []
     for i, s in enumerate(motif.stitches):
         if s.stitch_type is not StitchType.SATIN or s.width <= 0:
@@ -187,7 +229,17 @@ def t6_compensation_traction(motif: Motif) -> TestResult:
 # ---------------------------------------------------------------------------
 def t7_compteur_points(motif: Motif) -> TestResult:
     """Estimation cohérente du nombre de points : fill = area / (length × spacing)."""
-    fills = [s for s in motif.stitches if s.stitch_type is StitchType.FILL and s.length > 0 and s.spacing > 0]
+    if not motif.metadata_complete:
+        return not_applicable("T7", "Compteur de points", _METADATA_REASON)
+    # La sous-couche est un surcoût séparé : on ne compte que la couverture.
+    fills = [
+        s
+        for s in motif.stitches
+        if s.stitch_type is StitchType.FILL
+        and s.length > 0
+        and s.spacing > 0
+        and not is_underlay_fill(s)
+    ]
     if not fills:
         return TestResult(test_id="T7", label="Compteur de points", ok=True)
     # Utilisation du premier fill comme référence (longueur/pas homogènes).
@@ -259,6 +311,92 @@ def t8_ordonnnancement(motif: Motif) -> TestResult:
     )
 
 
+# ---------------------------------------------------------------------------
+# T9 — Taille du motif (Pfaff Creative Expression 750)
+# ---------------------------------------------------------------------------
+# Grand Dream Hoop (défaut) : 360 × 350 mm. Variante Deluxe : 360 × 200 mm.
+PFAFF_MAX_WIDTH_MM = 360.0
+PFAFF_MAX_HEIGHT_MM = 350.0
+PFAFF_DELUXE_MAX_WIDTH_MM = 360.0
+PFAFF_DELUXE_MAX_HEIGHT_MM = 200.0
+
+
+def t9_taille_motif(motif: Motif) -> TestResult:
+    """Taille du motif : largeur <= 360 mm et hauteur <= 350 mm (Grand Dream)."""
+    if motif.width_mm <= PFAFF_MAX_WIDTH_MM and motif.height_mm <= PFAFF_MAX_HEIGHT_MM:
+        return TestResult(test_id="T9", label="Taille du motif", ok=True)
+    obs = f"{motif.width_mm:.1f} × {motif.height_mm:.1f} mm"
+    threshold = "≤ 360 × 350 mm (défaut) / 360 × 200 mm (Deluxe)"
+    return TestResult(
+        test_id="T9",
+        label="Taille du motif",
+        ok=False,
+        signal=_signal("T9", "Motif trop grand pour la Pfaff 750", obs, threshold, obs),
+    )
+
+
+# ---------------------------------------------------------------------------
+# T10 — Longueur de point anormale pour la Pfaff 750
+# ---------------------------------------------------------------------------
+PFAFF_MAX_STITCH_LENGTH_MM = 6.0
+
+
+def t10_longueur_pfaff(motif: Motif) -> TestResult:
+    """Tout point hors jump de plus de 6 mm est anormal pour la Pfaff 750."""
+    problems = []
+    for i, s in enumerate(motif.stitches):
+        if s.stitch_type is StitchType.JUMP:
+            continue
+        if s.length > PFAFF_MAX_STITCH_LENGTH_MM:
+            problems.append((i, s.length, s.stitch_type.value))
+    if not problems:
+        return TestResult(test_id="T10", label="Longueur de point (Pfaff)", ok=True)
+    obs = "; ".join(f"#{i+1} {l:.2f}mm ({t})" for i, l, t in problems)
+    detail = " ".join(f"#{i+1} length={l:.2f}mm type={t}" for i, l, t in problems)
+    return TestResult(
+        test_id="T10",
+        label="Longueur de point (Pfaff)",
+        ok=False,
+        signal=_signal(
+            "T10",
+            "Point trop long pour la Pfaff 750",
+            obs,
+            "≤ 6 mm hors jump",
+            detail,
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# T11 — Coupes et sauts longs suspects
+# ---------------------------------------------------------------------------
+# Seuils explicites : au-delà, on considère qu'il y a trop de coupes / de sauts
+# longs pour une exécution propre sur une machine une aiguille (Pfaff 750).
+PFAFF_MAX_TRIMS = 10
+PFAFF_LONG_JUMP_MM = 5.0
+PFAFF_MAX_LONG_JUMPS = 10
+
+
+def t11_coupes(motif: Motif) -> TestResult:
+    """Compte les TRIM et les jumps >= 5 mm ; signale au-delà des seuils."""
+    trims = sum(1 for s in motif.stitches if s.stitch_type is StitchType.TRIM)
+    long_jumps = sum(
+        1
+        for s in motif.stitches
+        if s.stitch_type is StitchType.JUMP and s.jump >= PFAFF_LONG_JUMP_MM
+    )
+    if trims <= PFAFF_MAX_TRIMS and long_jumps <= PFAFF_MAX_LONG_JUMPS:
+        return TestResult(test_id="T11", label="Coupes / sauts longs", ok=True)
+    obs = f"{trims} coupe(s), {long_jumps} saut(s) ≥ {PFAFF_LONG_JUMP_MM:.1f} mm"
+    threshold = f"≤ {PFAFF_MAX_TRIMS} coupes et ≤ {PFAFF_MAX_LONG_JUMPS} sauts longs"
+    return TestResult(
+        test_id="T11",
+        label="Coupes / sauts longs",
+        ok=False,
+        signal=_signal("T11", "Trop de coupes ou de sauts longs", obs, threshold, obs),
+    )
+
+
 # Registre des règles du dispositif.
 ALL_RULES: list[TestRule] = [
     t1_longueur_point,
@@ -269,4 +407,7 @@ ALL_RULES: list[TestRule] = [
     t6_compensation_traction,
     t7_compteur_points,
     t8_ordonnnancement,
+    t9_taille_motif,
+    t10_longueur_pfaff,
+    t11_coupes,
 ]
