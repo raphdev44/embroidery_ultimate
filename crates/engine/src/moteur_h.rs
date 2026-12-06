@@ -244,6 +244,24 @@ fn join_points(a: &[Point], b: &[Point]) -> Vec<Point> {
         .collect()
 }
 
+/// Ramène chaque paire de rails sous `max_width` en rapprochant le second rail
+/// du premier. Les rails issus d'un contour irrégulier ou d'un anneau mal
+/// apparié peuvent se retrouver à 11 mm l'un de l'autre : sans ce garde-fou,
+/// `generate_satin` produit une barre transversale que l'invariant de points
+/// refuse ensuite pour tout le motif.
+fn clamp_satin_width(rail_a: &[Point], rail_b: &mut [Point], max_width: f64) {
+    if !max_width.is_finite() || max_width <= 0.0 {
+        return;
+    }
+    for (a, b) in rail_a.iter().zip(rail_b.iter_mut()) {
+        let gap = distance(*a, *b);
+        if gap > max_width {
+            let ratio = max_width / gap;
+            *b = (a.0 + (b.0 - a.0) * ratio, a.1 + (b.1 - a.1) * ratio);
+        }
+    }
+}
+
 fn closest_on_segment(point: Point, a: Point, b: Point) -> (Point, f64) {
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
@@ -376,11 +394,12 @@ fn push_satin(
             let Some((rail_a, rail_b)) = skeleton_rails(path, thickness, satin_limit_mm) else {
                 continue;
             };
-            let Some((rail_a, rail_b)) = trim_rails(&rail_a, &rail_b) else {
+            let Some((rail_a, mut rail_b)) = trim_rails(&rail_a, &rail_b) else {
                 continue;
             };
             let mean = thickness.iter().sum::<f64>() / thickness.len() as f64;
             let width = mean.clamp(0.8, satin_limit_mm.max(0.8));
+            clamp_satin_width(&rail_a, &mut rail_b, satin_limit_mm.max(0.8));
             let Ok(stitches) = generate_satin(&rail_a, &rail_b, Some(width), 0.4, color_index)
             else {
                 continue;
@@ -421,11 +440,12 @@ fn push_satin(
     } else {
         pair_rails_monotonic(&rail_a, &rail_b).unwrap_or((rail_a, rail_b))
     };
-    let Some((rail_a, rail_b)) = trim_rails(&rail_a, &rail_b) else {
+    let Some((rail_a, mut rail_b)) = trim_rails(&rail_a, &rail_b) else {
         return false;
     };
 
     let width = component.thickness_mm.clamp(0.8, satin_limit_mm.max(0.8));
+    clamp_satin_width(&rail_a, &mut rail_b, satin_limit_mm.max(0.8));
     let Ok(stitches) = generate_satin(&rail_a, &rail_b, Some(width), 0.4, color_index) else {
         return false;
     };
@@ -459,9 +479,10 @@ fn border_satin(
     let Some((rail_a, rail_b, _)) = ring_rails(&outer, &inner) else {
         return false;
     };
-    let Some((rail_a, rail_b)) = trim_rails(&rail_a, &rail_b) else {
+    let Some((rail_a, mut rail_b)) = trim_rails(&rail_a, &rail_b) else {
         return false;
     };
+    clamp_satin_width(&rail_a, &mut rail_b, border_mm.max(0.8));
     if let Some(object) = underlay_run(&join_points(&rail_a, &rail_b), color_index, true) {
         pending.push(PendingObject {
             color_index,
@@ -672,5 +693,34 @@ pub fn assign_moteur_h(
         assignment,
         warnings: Vec::new(),
         area_mm2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn les_paires_satin_ne_depassent_pas_la_largeur_max() {
+        let rail_a = [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)];
+        let mut rail_b = [(0.0, 11.5), (10.0, 11.5), (20.0, 11.5)];
+        clamp_satin_width(&rail_a, &mut rail_b, 5.5);
+
+        for (a, b) in rail_a.iter().zip(rail_b.iter()) {
+            assert!(
+                distance(*a, *b) <= 5.5 + 1e-9,
+                "paire satin à {:.2} mm",
+                distance(*a, *b)
+            );
+        }
+
+        let stitches = generate_satin(&rail_a, &rail_b, Some(5.5), 0.4, 0).expect("satin");
+        for pair in stitches.windows(2) {
+            let (left, right) = (&pair[0], &pair[1]);
+            if left.stitch_type == StitchType::Satin && right.stitch_type == StitchType::Satin {
+                let allowed = 5.5 + left.pull_compensation_mm.max(right.pull_compensation_mm) + 1.0;
+                assert!(distance((left.x, left.y), (right.x, right.y)) <= allowed);
+            }
+        }
     }
 }
