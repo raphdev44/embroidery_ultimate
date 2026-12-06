@@ -154,6 +154,17 @@ export interface MotifPayload {
   fabric: FabricProfile;
 }
 
+export interface EngineInfo {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface EnginesPayload {
+  default_id: string;
+  engines: EngineInfo[];
+}
+
 export interface Presets {
   machines: MachineProfile[];
   fabrics: FabricProfile[];

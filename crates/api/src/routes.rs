@@ -6,15 +6,14 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use broderie_engine::assign::{Assignment, assign_artwork};
-use broderie_engine::assign_bitmap::assign_bitmap;
+use broderie_engine::assign::Assignment;
 use broderie_engine::bitmap::{
-    BackgroundMode, BackgroundScope, BitmapOptions, DEFAULT_MIN_AREA_MM2, parse_bitmap,
+    BackgroundMode, BackgroundScope, BitmapOptions, DEFAULT_MIN_AREA_MM2, DigitizeMode,
     parse_hex_color,
 };
-use broderie_engine::compose::{assemble, assemble_sequenced};
 use broderie_engine::correct::{add_missing_underlay, split_long_stitches};
 use broderie_engine::demo::demo_motif;
+use broderie_engine::digitizer::{DigitizeRequest, DigitizerInfo, registry as digitizer_registry};
 use broderie_engine::document::{CompositeElement, compose};
 use broderie_engine::dst::{DstExport, export_dst};
 use broderie_engine::edit::{EditOp, edit_motif};
@@ -27,7 +26,6 @@ use broderie_engine::presets::{
     fabric as find_fabric, machine as find_machine,
 };
 use broderie_engine::quality::{QualityReport, evaluate};
-use broderie_engine::svg::parse_svg;
 
 use crate::error::ApiError;
 
@@ -52,6 +50,14 @@ pub struct HealthPayload {
     pub service: &'static str,
     pub version: &'static str,
     pub moteur: &'static str,
+    pub digitizer: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct EnginesPayload {
+    /// Moteur utilisé quand la requête n'en choisit pas (variable `DIGITIZER`).
+    pub default_id: String,
+    pub engines: Vec<DigitizerInfo>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +74,15 @@ pub async fn health_handler() -> Json<HealthPayload> {
         service: "broderie-mvp",
         version: env!("CARGO_PKG_VERSION"),
         moteur: broderie_engine::VERSION,
+        digitizer: digitizer_registry().default().info().id,
+    })
+}
+
+pub async fn engines_handler() -> Json<EnginesPayload> {
+    let registry = digitizer_registry();
+    Json(EnginesPayload {
+        default_id: registry.default_id().to_string(),
+        engines: registry.engines().map(|engine| engine.info()).collect(),
     })
 }
 
@@ -127,16 +142,6 @@ pub async fn demo_handler() -> Json<MotifPayload> {
     ))
 }
 
-fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        return Some("PNG");
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("JPEG");
-    }
-    None
-}
-
 fn parse_optional_u32(name: &str, value: &str, default: u32) -> Result<u32, ApiError> {
     let value = value.trim();
     if value.is_empty() {
@@ -166,6 +171,7 @@ fn bitmap_options(
     target_width_mm: &str,
     simplify_mm: &str,
     satin_limit_mm: &str,
+    digitize_mode: &str,
     background_mode: &str,
     background_color: &str,
     background_tolerance: &str,
@@ -199,12 +205,24 @@ fn bitmap_options(
         ));
     }
     let background_scope = if background_scope.trim().is_empty() {
+        // Absent : le moteur choisit selon le mode résolu (connected en zones,
+        // all en lignes).
         defaults.background_scope
     } else {
-        BackgroundScope::parse(background_scope).ok_or_else(|| {
+        Some(BackgroundScope::parse(background_scope).ok_or_else(|| {
             ApiError::unprocessable(format!(
                 "Paramètre « background_scope » invalide : « {} » (valeurs acceptées : connected, all).",
                 background_scope.trim()
+            ))
+        })?)
+    };
+    let digitize_mode = if digitize_mode.trim().is_empty() {
+        defaults.digitize_mode
+    } else {
+        DigitizeMode::parse(digitize_mode).ok_or_else(|| {
+            ApiError::unprocessable(format!(
+                "Paramètre « digitize_mode » invalide : « {} » (valeurs acceptées : auto, zones, lines).",
+                digitize_mode.trim()
             ))
         })?
     };
@@ -237,6 +255,7 @@ fn bitmap_options(
             satin_limit_mm,
             defaults.satin_limit_mm,
         )?,
+        digitize_mode,
         background_mode,
         background_color,
         background_tolerance: parse_optional_f64(
@@ -251,6 +270,16 @@ fn bitmap_options(
     Ok(options)
 }
 
+fn resolve_digitizer(id: &str) -> Result<&'static dyn broderie_engine::Digitizer, ApiError> {
+    digitizer_registry()
+        .resolve(if id.trim().is_empty() {
+            None
+        } else {
+            Some(id.trim())
+        })
+        .map_err(|err| ApiError::unprocessable(err.message().to_string()))
+}
+
 pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayload>, ApiError> {
     let mut artwork: Option<Vec<u8>> = None;
     let mut machine_id = String::new();
@@ -259,11 +288,13 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
     let mut target_width_mm = String::new();
     let mut simplify_mm = String::new();
     let mut satin_limit_mm = String::new();
+    let mut digitize_mode = String::new();
     let mut background_mode = String::new();
     let mut background_color = String::new();
     let mut background_tolerance = String::new();
     let mut background_scope = String::new();
     let mut exclude_colors: Vec<String> = Vec::new();
+    let mut digitizer_id = String::new();
 
     while let Some(field) = multipart
         .next_field()
@@ -297,6 +328,9 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
             "satin_limit_mm" => {
                 satin_limit_mm = field.text().await.unwrap_or_default();
             }
+            "digitize_mode" => {
+                digitize_mode = field.text().await.unwrap_or_default();
+            }
             "background_mode" => {
                 background_mode = field.text().await.unwrap_or_default();
             }
@@ -311,6 +345,10 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
             }
             "exclude_colors" => {
                 exclude_colors.push(field.text().await.unwrap_or_default());
+            }
+            // `engine` est accepté comme alias pour les intégrations existantes.
+            "digitizer" | "engine" => {
+                digitizer_id = field.text().await.unwrap_or_default();
             }
             _ => {}
         }
@@ -352,6 +390,7 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
         &target_width_mm,
         &simplify_mm,
         &satin_limit_mm,
+        &digitize_mode,
         &background_mode,
         &background_color,
         &background_tolerance,
@@ -359,79 +398,22 @@ pub async fn generate_handler(mut multipart: Multipart) -> Result<Json<MotifPayl
         &exclude_colors,
     )?;
 
-    if sniff_image(&bytes).is_some() {
-        let bitmap = parse_bitmap(&bytes, &options).map_err(ApiError::unprocessable)?;
-        let mut warnings = bitmap.warnings.clone();
-        if bitmap.components.is_empty() {
-            return Err(ApiError::unprocessable(
-                "Aucune zone exploitable dans cette image : essayez une image plus contrastée.",
-            ));
-        }
-
-        let generated = assign_bitmap(&bitmap, fabric, &mut warnings, options.satin_limit_mm);
-        if generated.objects.is_empty() {
-            return Err(ApiError::unprocessable(
-                "Les zones de cette image sont trop petites ou vides pour être brodées.",
-            ));
-        }
-
-        // Les objets sont déjà ordonnés par passes (satin → fill → contour) :
-        // on conserve cet ordre et on n'ajoute que les connecteurs.
-        let motif = assemble_sequenced("Artwork importé", &generated.objects, generated.area_mm2);
-        if motif.stitches.is_empty() {
-            return Err(ApiError::unprocessable(
-                "La génération n'a produit aucun point : essayez une image plus simple.",
-            ));
-        }
-
-        return Ok(Json(payload(
-            motif,
-            machine,
+    let digitizer = resolve_digitizer(&digitizer_id)?;
+    let digitized = digitizer
+        .digitize(&DigitizeRequest {
+            bytes: &bytes,
+            bitmap_options: &options,
             fabric,
-            warnings,
-            generated.assignment,
-        )));
-    }
-
-    let text = String::from_utf8(bytes).map_err(|_| {
-        ApiError::unprocessable(
-            "Format d'artwork non reconnu : importez un SVG ou une image PNG/JPEG.",
-        )
-    })?;
-    if !text.trim_start().starts_with('<') {
-        return Err(ApiError::unprocessable(
-            "Format d'artwork non reconnu : importez un SVG ou une image PNG/JPEG.",
-        ));
-    }
-
-    let svg = parse_svg(&text).map_err(ApiError::unprocessable)?;
-    let mut warnings = svg.warnings.clone();
-    if svg.shapes.is_empty() {
-        return Err(ApiError::unprocessable(
-            "Aucune forme exploitable dans ce SVG : vérifiez qu'il contient des tracés vectoriels.",
-        ));
-    }
-
-    let generated = assign_artwork(&svg.shapes, fabric, &mut warnings);
-    if generated.objects.is_empty() {
-        return Err(ApiError::unprocessable(
-            "Les formes de cet artwork sont trop petites ou vides pour être brodées.",
-        ));
-    }
-
-    let motif = assemble("Artwork importé", &generated.objects, generated.area_mm2);
-    if motif.stitches.is_empty() {
-        return Err(ApiError::unprocessable(
-            "La génération n'a produit aucun point : essayez un artwork plus simple.",
-        ));
-    }
+            machine,
+        })
+        .map_err(|err| ApiError::unprocessable(err.message().to_string()))?;
 
     Ok(Json(payload(
-        motif,
+        digitized.motif,
         machine,
         fabric,
-        warnings,
-        generated.assignment,
+        digitized.warnings,
+        digitized.assignment,
     )))
 }
 

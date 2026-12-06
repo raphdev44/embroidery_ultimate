@@ -25,7 +25,10 @@
 //! - **Bruit** : les composantes sous `min_area_mm2` sont fusionnées dans le
 //!   label voisin majoritaire quand c'est possible, sinon écartées ; chaque
 //!   cas est compté dans les avertissements.
-//! - **Simplification** : Douglas-Peucker dans l'unité finale (mm).
+//! - **Contours** : tracé au bord des pixels, puis lissage binomial à pas
+//!   sub-pixel avant Douglas-Peucker (mm). L'escalier de pixel est effacé
+//!   alors que les angles réels (coins, pointes) restent nets : sans ce
+//!   lissage, un contour basse résolution reste crénelé.
 //!
 //! La sortie `BitmapArtwork::shapes` reste un contrat compatible SVG (un
 //! `Shape` par contour extérieur) ; les trous et les mesures sont transmis à
@@ -71,6 +74,55 @@ pub const MAX_SATIN_LIMIT_MM: f64 = 12.0;
 pub const THIN_MAX_MM: f64 = 0.9;
 /// Longueur minimale d'une branche de squelette conservée (mm).
 pub const MIN_SKELETON_BRANCH_MM: f64 = 0.8;
+
+// --- Résolution automatique du mode de digitalisation ----------------------
+//
+// Une image est traitée comme un réseau de traits (`lines`) si :
+// - au moins 90 % des pixels opaques ont un écart max-min de canaux ≤ 24/255
+//   (image quasi monochrome, typiquement un dessin au trait) ; ou
+// - les deux clusters CIELAB les plus peuplés couvrent au moins 95 % des
+//   pixels opaques (deux teintes seulement : trait + fond).
+// Sinon elle est traitée en zones pleines.
+pub const QUASI_MONO_CHANNEL_SPREAD: u8 = 24;
+pub const QUASI_MONO_MIN_FRACTION: f64 = 0.90;
+pub const TWO_CLUSTER_MIN_FRACTION: f64 = 0.95;
+/// Au-delà de cette part de pixels opaques retirés, le fond est signalé comme
+/// probablement trop large (avertissement, pas d'échec).
+pub const BACKGROUND_OVERREMOVAL_FRACTION: f64 = 0.95;
+/// Part minimale de pixels fins dans une composante épaisse pour la traiter
+/// en tronçons le long du squelette (bande + masse) plutôt qu'en aplat global.
+pub const MIXED_THIN_FRACTION: f64 = 0.25;
+
+/// Mode de digitalisation d'une image bitmap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DigitizeMode {
+    /// Résolution automatique après quantification (défaut).
+    #[default]
+    Auto,
+    /// Zones colorées pleines : classification par composante ou par tronçons.
+    Zones,
+    /// Réseau de traits : squelette, run et satin local, jamais de fill global.
+    Lines,
+}
+
+impl DigitizeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DigitizeMode::Auto => "auto",
+            DigitizeMode::Zones => "zones",
+            DigitizeMode::Lines => "lines",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(DigitizeMode::Auto),
+            "zones" | "zone" => Some(DigitizeMode::Zones),
+            "lines" | "lignes" | "line" => Some(DigitizeMode::Lines),
+            _ => None,
+        }
+    }
+}
 
 /// Mode de retrait du fond.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -140,12 +192,16 @@ pub struct BitmapOptions {
     pub min_area_mm2: f64,
     /// Limite d'épaisseur du satin (mm) ; au-delà, remplissage tatami.
     pub satin_limit_mm: f64,
+    /// Mode de digitalisation demandé (`auto` par défaut).
+    pub digitize_mode: DigitizeMode,
     pub background_mode: BackgroundMode,
     /// Couleur de fond explicite (obligatoire en mode `color`).
     pub background_color: Option<[u8; 3]>,
     /// Tolérance de sélection du fond, en distance Lab.
     pub background_tolerance: f64,
-    pub background_scope: BackgroundScope,
+    /// Portée du fond ; `None` = dépend du mode résolu : `connected` en zones,
+    /// `all` en mode lignes (décision PO du 06/12/2026).
+    pub background_scope: Option<BackgroundScope>,
     /// Couleurs retirées quelle que soit la portée (distance Lab ≤ tolérance).
     pub exclude_colors: Vec<[u8; 3]>,
 }
@@ -158,10 +214,11 @@ impl Default for BitmapOptions {
             simplify_mm: 0.4,
             min_area_mm2: DEFAULT_MIN_AREA_MM2,
             satin_limit_mm: DEFAULT_SATIN_LIMIT_MM,
+            digitize_mode: DigitizeMode::Auto,
             background_mode: BackgroundMode::AutoBorders,
             background_color: None,
             background_tolerance: DEFAULT_BACKGROUND_TOLERANCE,
-            background_scope: BackgroundScope::Connected,
+            background_scope: None,
             exclude_colors: Vec::new(),
         }
     }
@@ -238,8 +295,54 @@ pub struct BitmapComponent {
     pub elongation: f64,
     /// Angle principal des moments (degrés, 0..180).
     pub angle_deg: f64,
-    /// Axes médians (traits fins) en mm, branches élaguées et simplifiées.
+    /// Axes médians (traits fins, ou tronçons d'une forme mixte) en mm,
+    /// branches de moins de 0,8 mm élaguées et polylignes simplifiées.
     pub skeleton: Vec<Vec<Point>>,
+    /// Épaisseur locale (mm) de chaque point du squelette, même longueur que
+    /// `skeleton` (2 × transformée de distance, lissée à l'affectation).
+    pub skeleton_thickness: Vec<Vec<f64>>,
+    /// Part des pixels de la composante dont l'épaisseur locale est ≤ 0,9 mm.
+    pub thin_fraction: f64,
+}
+
+/// Résumé du retrait de fond, exposé avec le résultat de segmentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundRemoval {
+    /// Mode demandé (`none`, `auto_borders`, `color`).
+    pub mode: BackgroundMode,
+    /// Portée effectivement appliquée (résolue depuis le mode si absente).
+    pub scope: BackgroundScope,
+    /// Couleur de référence détectée ou fournie, en sRGB.
+    pub color: Option<[u8; 3]>,
+    /// Nombre de pixels opaques retirés (fond et couleurs exclues).
+    pub removed_pixels: usize,
+    /// Nombre de pixels opaques avant retrait.
+    pub opaque_pixels: usize,
+    /// Part des pixels opaques retirés (0..1).
+    pub removed_fraction: f64,
+}
+
+impl BackgroundRemoval {
+    /// Vrai si un retrait était demandé (fond ou couleurs exclues).
+    pub fn requested(&self) -> bool {
+        self.mode != BackgroundMode::None || self.removed_pixels > 0
+    }
+
+    /// Résumé lisible en français, ajouté aux avertissements de la réponse.
+    pub fn summary(&self) -> String {
+        let scope = match self.scope {
+            BackgroundScope::Connected => "connectée aux bords",
+            BackgroundScope::All => "toutes zones de la couleur",
+        };
+        let color = self
+            .color
+            .map(rgb_hex)
+            .unwrap_or_else(|| "couleurs exclues".to_string());
+        format!(
+            "Fond retiré : {color}, portée {scope}, {:.1} % des pixels opaques.",
+            self.removed_fraction * 100.0
+        )
+    }
 }
 
 /// Résultat vectoriel d'une image bitmap.
@@ -253,6 +356,10 @@ pub struct BitmapArtwork {
     pub width_mm: f64,
     pub height_mm: f64,
     pub source_kind: String,
+    /// Mode de digitalisation effectivement appliqué (`auto` résolu).
+    pub digitize_mode: DigitizeMode,
+    /// Couleur de fond retirée, portée et part des pixels opaques.
+    pub background_removal: BackgroundRemoval,
 }
 
 /// Valide les dimensions avant tout décodage complet (protection mémoire).
@@ -330,7 +437,19 @@ pub fn parse_bitmap(bytes: &[u8], options: &BitmapOptions) -> Result<BitmapArtwo
 
     let (palette, mut labels) = quantize(&pixels, width, height, options.max_colors);
     let mut warnings = Vec::new();
-    remove_background(&mut labels, width, height, &palette, options, &mut warnings);
+    let digitize_mode = resolve_digitize_mode(&pixels, &labels, options.digitize_mode);
+    let background_removal = remove_background(
+        &mut labels,
+        width,
+        height,
+        &palette,
+        options,
+        digitize_mode,
+        &mut warnings,
+    );
+    if background_removal.removed_pixels > 0 {
+        warnings.push(background_removal.summary());
+    }
 
     // Fusion des micro-composantes dans le label voisin majoritaire (3 passes
     // au plus), puis recomposition ; rien n'est abandonné silencieusement.
@@ -396,8 +515,15 @@ pub fn parse_bitmap(bytes: &[u8], options: &BitmapOptions) -> Result<BitmapArtwo
             discarded += 1;
             continue;
         }
-        let geometry =
-            analyze_component(&component.pixels, width, height, scale, options.simplify_mm);
+        let geometry = analyze_component(
+            &component.pixels,
+            width,
+            height,
+            scale,
+            options.simplify_mm,
+            options.satin_limit_mm,
+            digitize_mode,
+        );
         if geometry.outer.len() < 3 {
             discarded += 1;
             continue;
@@ -416,6 +542,8 @@ pub fn parse_bitmap(bytes: &[u8], options: &BitmapOptions) -> Result<BitmapArtwo
             elongation: geometry.elongation,
             angle_deg: geometry.angle_deg,
             skeleton: geometry.skeleton,
+            skeleton_thickness: geometry.skeleton_thickness,
+            thin_fraction: geometry.thin_fraction,
         });
     }
 
@@ -468,6 +596,8 @@ pub fn parse_bitmap(bytes: &[u8], options: &BitmapOptions) -> Result<BitmapArtwo
         width_mm: options.target_width_mm,
         height_mm,
         source_kind: format_name(format).to_string(),
+        digitize_mode,
+        background_removal,
     })
 }
 
@@ -997,15 +1127,67 @@ fn neighbors4(x: usize, y: usize, width: usize, height: usize) -> Vec<(usize, us
     out
 }
 
-/// Retire le fond et les couleurs exclues ; renvoie le nombre de pixels retirés.
+/// Résout le mode automatique après quantification.
+///
+/// `lines` si au moins 90 % des pixels opaques ont un écart max-min de canaux
+/// ≤ 24/255, ou si les deux clusters CIELAB les plus peuplés couvrent au moins
+/// 95 % des pixels opaques. Sinon `zones`.
+fn resolve_digitize_mode(
+    pixels: &[Option<[u8; 3]>],
+    labels: &[i16],
+    requested: DigitizeMode,
+) -> DigitizeMode {
+    if requested != DigitizeMode::Auto {
+        return requested;
+    }
+    let mut opaque = 0usize;
+    let mut quasi_monochrome = 0usize;
+    let mut counts: HashMap<i16, usize> = HashMap::new();
+    for (pixel, label) in pixels.iter().zip(labels.iter()) {
+        let Some(rgb) = pixel else { continue };
+        if *label < 0 {
+            continue;
+        }
+        opaque += 1;
+        let max = *rgb.iter().max().unwrap_or(&0);
+        let min = *rgb.iter().min().unwrap_or(&0);
+        if max - min <= QUASI_MONO_CHANNEL_SPREAD {
+            quasi_monochrome += 1;
+        }
+        *counts.entry(*label).or_default() += 1;
+    }
+    if opaque == 0 {
+        return DigitizeMode::Zones;
+    }
+    if quasi_monochrome as f64 / opaque as f64 >= QUASI_MONO_MIN_FRACTION {
+        return DigitizeMode::Lines;
+    }
+    let mut populations: Vec<usize> = counts.into_values().collect();
+    populations.sort_unstable_by(|a, b| b.cmp(a));
+    let top_two: usize = populations.iter().take(2).sum();
+    if top_two as f64 / opaque as f64 >= TWO_CLUSTER_MIN_FRACTION {
+        return DigitizeMode::Lines;
+    }
+    DigitizeMode::Zones
+}
+
+/// Retire le fond et les couleurs exclues ; renvoie le résumé du retrait.
 fn remove_background(
     labels: &mut [i16],
     width: usize,
     height: usize,
     palette: &[PaletteColor],
     options: &BitmapOptions,
+    digitize_mode: DigitizeMode,
     warnings: &mut Vec<String>,
-) -> usize {
+) -> BackgroundRemoval {
+    // La portée par défaut dépend du mode résolu (décision PO 06/12/2026) :
+    // zones pleines -> zones reliées aux bords ; traits -> toute la couleur.
+    let scope = options.background_scope.unwrap_or(match digitize_mode {
+        DigitizeMode::Lines => BackgroundScope::All,
+        _ => BackgroundScope::Connected,
+    });
+    let opaque_pixels = labels.iter().filter(|label| **label >= 0).count();
     let mut removed_labels = vec![false; palette.len()];
     let mut excluded_labels = vec![false; palette.len()];
 
@@ -1041,10 +1223,13 @@ fn remove_background(
         }
     }
 
-    // Couleur de référence du fond.
-    let reference: Option<[f64; 3]> = match options.background_mode {
+    // Couleur de référence du fond : couleur explicite, ou moyenne du cluster
+    // dominant parmi les pixels opaques du bord de l'image.
+    let reference: Option<(Option<[f64; 3]>, [u8; 3])> = match options.background_mode {
         BackgroundMode::None => None,
-        BackgroundMode::Color => options.background_color.map(rgb_to_lab),
+        BackgroundMode::Color => options
+            .background_color
+            .map(|rgb| (Some(rgb_to_lab(rgb)), rgb)),
         BackgroundMode::AutoBorders => {
             let mut counts: HashMap<i16, usize> = HashMap::new();
             let border = |x: usize, y: usize, counts: &mut HashMap<i16, usize>| {
@@ -1068,14 +1253,15 @@ fn remove_background(
             counts
                 .into_iter()
                 .max_by_key(|(label, count)| (*count, *label))
-                .map(|(label, _)| palette[label as usize].lab)
+                .and_then(|(label, _)| palette.get(label as usize).map(|entry| (None, entry.rgb)))
         }
     };
 
     let has_reference = reference.is_some();
-    if let Some(reference) = reference {
+    if let Some((explicit_lab, rgb)) = reference {
+        let reference_lab = explicit_lab.unwrap_or_else(|| rgb_to_lab(rgb));
         for (index, entry) in palette.iter().enumerate() {
-            if lab_distance(reference, entry.lab) <= options.background_tolerance {
+            if lab_distance(reference_lab, entry.lab) <= options.background_tolerance {
                 removed_labels[index] = true;
             }
         }
@@ -1084,7 +1270,7 @@ fn remove_background(
     let is_removed =
         |label: i16| label >= 0 && removed_labels.get(label as usize).copied().unwrap_or(false);
 
-    if options.background_scope == BackgroundScope::All {
+    if scope == BackgroundScope::All {
         for label in labels.iter_mut() {
             if is_removed(*label) {
                 *label = -1;
@@ -1127,13 +1313,41 @@ fn remove_background(
         }
     }
 
-    if has_reference && removed == 0 {
+    let requested =
+        options.background_mode != BackgroundMode::None || !options.exclude_colors.is_empty();
+    if requested && removed == 0 {
+        if has_reference {
+            warnings.push(format!(
+                "Le fond demandé n'a retiré aucune zone : vérifiez la couleur de référence et la tolérance ({:.0}).",
+                options.background_tolerance
+            ));
+        } else {
+            warnings.push(
+                "Le retrait demandé n'a retiré aucune zone : vérifiez les couleurs exclues et la tolérance."
+                    .to_string(),
+            );
+        }
+    }
+    let removed_fraction = if opaque_pixels > 0 {
+        removed as f64 / opaque_pixels as f64
+    } else {
+        0.0
+    };
+    if removed_fraction > BACKGROUND_OVERREMOVAL_FRACTION {
         warnings.push(format!(
-            "Le fond demandé n'a retiré aucune zone : vérifiez la couleur de référence et la tolérance ({:.0}).",
+            "Presque tout a été retiré ({:.1} % des pixels opaques) : vérifiez la tolérance ({:.0}) et la couleur de fond.",
+            removed_fraction * 100.0,
             options.background_tolerance
         ));
     }
-    removed
+    BackgroundRemoval {
+        mode: options.background_mode,
+        scope,
+        color: reference.map(|(_, rgb)| rgb),
+        removed_pixels: removed,
+        opaque_pixels,
+        removed_fraction,
+    }
 }
 
 struct RawComponent {
@@ -1176,14 +1390,23 @@ struct ComponentGeometry {
     elongation: f64,
     angle_deg: f64,
     skeleton: Vec<Vec<Point>>,
+    skeleton_thickness: Vec<Vec<f64>>,
+    thin_fraction: f64,
 }
 
+/// Allongement minimal d'une forme mixte (bande fine + masse) traitée en
+/// tronçons de squelette plutôt qu'en aplat global.
+pub const MIXED_MIN_ELONGATION: f64 = 1.2;
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_component(
     pixels: &[usize],
     width: usize,
     _height: usize,
     scale: f64,
     simplify_mm: f64,
+    satin_limit_mm: f64,
+    digitize_mode: DigitizeMode,
 ) -> ComponentGeometry {
     let mut min_x = usize::MAX;
     let mut min_y = usize::MAX;
@@ -1221,6 +1444,19 @@ fn analyze_component(
 
     let (elongation, angle_deg) = principal_axes(pixels, width);
 
+    // Part des pixels dont l'épaisseur locale (2 × distance) est ≤ 0,9 mm :
+    // un tronc fin dans une feuille épaisse donne une part élevée, un aplat
+    // homogène une part faible (seule la bordure est fine).
+    let mut thin_pixels = 0usize;
+    for &index in pixels {
+        let (x, y) = (index % width, index / width);
+        let local = distance[(y - min_y + 1) * padded_width + (x - min_x + 1)];
+        if 2.0 * (local as f64) / 3.0 * scale <= THIN_MAX_MM {
+            thin_pixels += 1;
+        }
+    }
+    let thin_fraction = thin_pixels as f64 / pixels.len().max(1) as f64;
+
     let (outer_contours, hole_contours) = trace_contours(&mask, local_width, local_height);
     let to_mm = |point: (f64, f64)| -> Point {
         (
@@ -1229,28 +1465,44 @@ fn analyze_component(
         )
     };
 
+    // Un trait plus fin que 2,5 pixels perdrait son épaisseur au lissage : sa
+    // géométrie est conservée telle quelle (rails satin et axe médian exacts).
+    let smooth_pixel_mm = if thickness_mm >= 2.5 * scale {
+        scale
+    } else {
+        0.0
+    };
+
     let mut outer: Vec<Point> = Vec::new();
     let mut best_area = 0.0;
     for contour in outer_contours {
         let points: Vec<Point> = contour.into_iter().map(to_mm).collect();
-        let simplified = simplify_closed(&points, simplify_mm);
-        let area = polygon_area(&simplified).abs();
-        if simplified.len() >= 3 && area > best_area {
+        let refined = refine_contour(&points, smooth_pixel_mm, simplify_mm);
+        let area = polygon_area(&refined).abs();
+        if refined.len() >= 3 && area > best_area {
             best_area = area;
-            outer = simplified;
+            outer = refined;
         }
     }
 
     let mut holes = Vec::new();
     for contour in hole_contours {
         let points: Vec<Point> = contour.into_iter().map(to_mm).collect();
-        let simplified = simplify_closed(&points, simplify_mm);
-        if simplified.len() >= 3 && polygon_area(&simplified).abs() >= 0.2 {
-            holes.push(simplified);
+        let refined = refine_contour(&points, smooth_pixel_mm, simplify_mm);
+        if refined.len() >= 3 && polygon_area(&refined).abs() >= 0.2 {
+            holes.push(refined);
         }
     }
 
-    let skeleton = if thickness_mm <= THIN_MAX_MM {
+    // Le squelette est calculé pour les traits fins (run axial), en mode
+    // lignes pour toutes les composantes, et pour une forme épaisse allongée
+    // qui contient une part significative de pixels fins (forme mixte).
+    let needs_skeleton = digitize_mode == DigitizeMode::Lines
+        || thickness_mm <= THIN_MAX_MM
+        || (thickness_mm > satin_limit_mm
+            && elongation >= MIXED_MIN_ELONGATION
+            && thin_fraction >= MIXED_THIN_FRACTION);
+    let (skeleton, skeleton_thickness) = if needs_skeleton {
         skeleton_paths(
             &mask,
             local_width,
@@ -1259,9 +1511,11 @@ fn analyze_component(
             min_x,
             min_y,
             simplify_mm,
+            &distance,
+            padded_width,
         )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     ComponentGeometry {
@@ -1271,6 +1525,8 @@ fn analyze_component(
         elongation,
         angle_deg,
         skeleton,
+        skeleton_thickness,
+        thin_fraction,
     }
 }
 
@@ -1547,6 +1803,134 @@ fn simplify_closed(points: &[(f64, f64)], tolerance: f64) -> Vec<(f64, f64)> {
     }
 }
 
+/// Ré-échantillonne un contour fermé (dernier point implicite) à `count`
+/// points régulièrement espacés le long de son périmètre.
+fn resample_closed_contour(points: &[(f64, f64)], count: usize) -> Vec<(f64, f64)> {
+    let n = points.len();
+    if n < 2 {
+        return points.to_vec();
+    }
+    let mut cumulative = Vec::with_capacity(n + 1);
+    cumulative.push(0.0);
+    for index in 0..n {
+        let a = points[index];
+        let b = points[(index + 1) % n];
+        let last = cumulative[index];
+        cumulative.push(last + (b.0 - a.0).hypot(b.1 - a.1));
+    }
+    let total = *cumulative.last().unwrap();
+    if total <= 1e-9 {
+        return points.to_vec();
+    }
+    let count = count.max(4);
+    let mut out = Vec::with_capacity(count);
+    let mut segment = 0usize;
+    for index in 0..count {
+        let target = total * index as f64 / count as f64;
+        while segment + 1 < n && cumulative[segment + 1] < target {
+            segment += 1;
+        }
+        let length = cumulative[segment + 1] - cumulative[segment];
+        let t = if length <= 0.0 {
+            0.0
+        } else {
+            ((target - cumulative[segment]) / length).clamp(0.0, 1.0)
+        };
+        let a = points[segment];
+        let b = points[(segment + 1) % n];
+        out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+    }
+    out
+}
+
+/// Lisse un contour tracé au bord des pixels avant sa simplification.
+///
+/// Le tracé binaire produit un escalier d'amplitude ≈ 0,5 pixel : Douglas-Peucker
+/// seul ne peut pas l'effacer quand le pixel vaut plusieurs dixièmes de
+/// millimètre (image de petite taille ou grande largeur cible), d'où des
+/// contours crénelés qui s'écartent de la forme d'origine. On ré-échantillonne
+/// le contour à pas sub-pixel, on épingle les angles réels (un point dont
+/// l'écart au segment ±3 px dépasse un demi-pixel : coin, pointe) puis on
+/// applique un lissage binomial en laissant ces angles fixes. L'escalier
+/// disparaît, les coins restent nets, et la forme se referme sur elle-même.
+fn refine_contour(raw: &[(f64, f64)], pixel_mm: f64, simplify_mm: f64) -> Vec<(f64, f64)> {
+    let mut closed: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    for point in raw {
+        let duplicate = closed
+            .last()
+            .map(|last| (last.0 - point.0).hypot(last.1 - point.1) < 1e-9)
+            .unwrap_or(false);
+        if !duplicate {
+            closed.push(*point);
+        }
+    }
+    if closed.len() > 1 {
+        let first = closed[0];
+        let last = closed[closed.len() - 1];
+        if (first.0 - last.0).hypot(first.1 - last.1) < 1e-9 {
+            closed.pop();
+        }
+    }
+    if closed.len() < 8 || pixel_mm <= 0.0 {
+        return simplify_closed(&closed, simplify_mm);
+    }
+    let tolerance = (simplify_mm * 0.5).clamp(0.08, 0.6);
+
+    let perimeter: f64 = (0..closed.len())
+        .map(|index| {
+            let a = closed[index];
+            let b = closed[(index + 1) % closed.len()];
+            (b.0 - a.0).hypot(b.1 - a.1)
+        })
+        .sum();
+    if perimeter <= 1e-9 {
+        return closed;
+    }
+    let step = (pixel_mm * 0.5).clamp(0.02, 0.25);
+    let count = (perimeter / step).round().clamp(16.0, 6_000.0) as usize;
+    let samples = resample_closed_contour(&closed, count);
+    let n = samples.len();
+    if n < 8 {
+        return simplify_closed(&closed, tolerance);
+    }
+
+    // Fenêtre d'angle ≈ 3 px de part et d'autre : un cran d'escalier dévie de
+    // moins d'un demi-pixel de la corde, un vrai coin de deux à trois pixels.
+    let window = ((3.0 * pixel_mm) / step).round().clamp(2.0, 24.0) as usize;
+    let corner_threshold = (0.75 * pixel_mm).max(0.12);
+    let mut pinned = vec![false; n];
+    for index in 0..n {
+        let a = samples[(index + n - window) % n];
+        let b = samples[(index + window) % n];
+        let deviation = perpendicular_distance(samples[index], a, b);
+        pinned[index] = deviation > corner_threshold;
+    }
+
+    let mut current = samples;
+    for _ in 0..4 {
+        let previous = current.clone();
+        for index in 0..n {
+            if pinned[index] {
+                continue;
+            }
+            let before = previous[(index + n - 1) % n];
+            let after = previous[(index + 1) % n];
+            let middle = previous[index];
+            current[index] = (
+                (before.0 + 2.0 * middle.0 + after.0) / 4.0,
+                (before.1 + 2.0 * middle.1 + after.1) / 4.0,
+            );
+        }
+    }
+
+    let simplified = simplify_closed(&current, tolerance);
+    if simplified.len() >= 3 {
+        simplified
+    } else {
+        simplify_closed(&closed, tolerance)
+    }
+}
+
 // --- Squelette (Zhang-Suen + élagage + vectorisation) ----------------------
 
 fn skeleton_neighbors(
@@ -1759,49 +2143,83 @@ fn skeleton_paths(
     scale: f64,
     offset_x: usize,
     offset_y: usize,
-    simplify_mm: f64,
-) -> Vec<Vec<Point>> {
-    let thinned = thin(mask, width, height);
-    let raw_paths = trace_skeleton(&thinned, width, height);
-    let tolerance = simplify_mm.min(0.3);
-    let mut paths: Vec<Vec<Point>> = Vec::new();
+    _simplify_mm: f64,
+    distance: &[u32],
+    padded_width: usize,
+) -> (Vec<Vec<Point>>, Vec<Vec<f64>>) {
+    // L'amincissement doit voir un bord de fond : un masque plein collé à sa
+    // boîte englobante n'aurait aucun pixel de bord supprimable (Zhang-Suen
+    // ne retire que les contours). On travaille donc sur le masque bordé d'un
+    // pixel de fond, déjà utilisé par la transformée de distance.
+    let padded_height = height + 2;
+    let mut padded = vec![false; padded_width * padded_height];
+    for y in 0..height {
+        for x in 0..width {
+            padded[(y + 1) * padded_width + (x + 1)] = mask[y * width + x];
+        }
+    }
+    let thinned = thin(&padded, padded_width, padded_height);
+    let raw_paths = trace_skeleton(&thinned, padded_width, padded_height);
+    let mut paths: Vec<(Vec<Point>, Vec<f64>)> = Vec::new();
     for path in raw_paths {
         let points: Vec<Point> = path
             .iter()
             .map(|(x, y)| {
                 (
-                    (*x as f64 + 0.5 + offset_x as f64) * scale,
-                    (*y as f64 + 0.5 + offset_y as f64) * scale,
+                    (*x as f64 - 1.0 + 0.5 + offset_x as f64) * scale,
+                    (*y as f64 - 1.0 + 0.5 + offset_y as f64) * scale,
                 )
             })
             .collect();
-        let simplified = simplify_open(&points, tolerance);
-        let length: f64 = simplified
+        // Épaisseur locale = 2 × transformée de distance au pixel du squelette
+        // (coordonnées déjà dans le masque bordé).
+        let thickness: Vec<f64> = path
+            .iter()
+            .map(|(x, y)| {
+                let index = y * padded_width + x;
+                2.0 * (distance.get(index).copied().unwrap_or(0) as f64) / 3.0 * scale
+            })
+            .collect();
+        // Les points du squelette restent au pas du pixel : simplifier la
+        // polyligne avant de lire l'épaisseur effacerait la transition entre
+        // un tronc fin et une masse épaisse (la classification par tronçons
+        // s'appuie sur ce profil).
+        let length: f64 = points
             .windows(2)
             .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
             .sum();
-        if simplified.len() >= 2 && length >= MIN_SKELETON_BRANCH_MM {
-            paths.push(simplified);
+        if points.len() >= 2 && length >= MIN_SKELETON_BRANCH_MM {
+            paths.push((points, thickness));
         }
     }
-    merge_paths(paths, 2.0 * scale)
+    let merged = merge_paths(paths, 2.0 * scale);
+    let mut skeleton = Vec::with_capacity(merged.len());
+    let mut skeleton_thickness = Vec::with_capacity(merged.len());
+    for (points, thickness) in merged {
+        skeleton.push(points);
+        skeleton_thickness.push(thickness);
+    }
+    (skeleton, skeleton_thickness)
 }
 
 /// Recoud les fragments séparés par les nœuds du squelette (jonctions en
 /// escalier) en polylignes continues, sans déplacer aucun point.
-fn merge_paths(mut paths: Vec<Vec<Point>>, tolerance: f64) -> Vec<Vec<Point>> {
-    let mut merged: Vec<Vec<Point>> = Vec::new();
+fn merge_paths(
+    mut paths: Vec<(Vec<Point>, Vec<f64>)>,
+    tolerance: f64,
+) -> Vec<(Vec<Point>, Vec<f64>)> {
+    let mut merged: Vec<(Vec<Point>, Vec<f64>)> = Vec::new();
     while let Some(mut current) = paths.pop() {
         loop {
-            let Some(end) = current.last().copied() else {
+            let Some(end) = current.0.last().copied() else {
                 break;
             };
             let mut best: Option<(usize, bool, f64)> = None;
             for (index, other) in paths.iter().enumerate() {
-                if other.len() < 2 {
+                if other.0.len() < 2 {
                     continue;
                 }
-                for (at_start, point) in [(true, other[0]), (false, other[other.len() - 1])] {
+                for (at_start, point) in [(true, other.0[0]), (false, other.0[other.0.len() - 1])] {
                     let d = (point.0 - end.0).hypot(point.1 - end.1);
                     if d <= tolerance && best.map(|(_, _, best_d)| d < best_d).unwrap_or(true) {
                         best = Some((index, at_start, d));
@@ -1813,9 +2231,11 @@ fn merge_paths(mut paths: Vec<Vec<Point>>, tolerance: f64) -> Vec<Vec<Point>> {
             };
             let mut other = paths.remove(index);
             if !at_start {
-                other.reverse();
+                other.0.reverse();
+                other.1.reverse();
             }
-            current.extend(other.into_iter().skip(1));
+            current.0.extend(other.0.into_iter().skip(1));
+            current.1.extend(other.1.into_iter().skip(1));
         }
         merged.push(current);
     }

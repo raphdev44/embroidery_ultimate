@@ -83,27 +83,54 @@ dur côté front : presets, indicateurs, alertes et points viennent de l'API.
 ### Digitalisation bitmap (PNG/JPEG)
 
 Le même endpoint `/api/generate` accepte désormais un SVG ou une image **PNG ou
-JPEG**. La v2 remplace l'ancienne approche : filtre médian 3×3 puis majorité 3×3
-sur la grille de labels (liserés d'anti-aliasing absorbés), quantification
-déterministe **CIELAB** (median-cut complété par les teintes les plus éloignées
+JPEG**. La **v3** remplace l'approche v2. Le décodage borné, la quantification
+**CIELAB** déterministe (median-cut complété par les teintes les plus éloignées
 de l'histogramme, k-moyennes pondérées, fusion des nuances à moins de 25 de
-distance Lab, conversion D65 maison), retrait du fond,
-composantes connexes mesurées (transformée de distance et moments/PCA), trous
-soustraits, puis affectation dédiée `assign_bitmap` :
+distance Lab, conversion D65 maison), le nettoyage des micro-zones, la
+simplification Douglas-Peucker et les contours lissés à pas sub-pixel sont
+conservés. Chaque composante est mesurée localement : transformée de distance
+(chamfer deux passes), épaisseur le long de la forme, allongement et angle par
+PCA, et **squelette Zhang-Suen** pour le réseau de traits.
 
-- trait fin (≤ 0,9 mm) → **run axial** (axe médian apparié, jamais le périmètre) ;
-- bande ou anneau (≤ `satin_limit_mm`, allongement ≥ 1,2 ou anneau) → **satin**
-  sur rails appariés le long du contour ;
-- surface → **remplissage** tatami orienté sur l'angle principal, trous soustraits,
-  puis une passe de contour.
+Mode de digitalisation `digitize_mode` (**auto** par défaut) :
+
+- `auto` est résolu de façon déterministe après quantification et avant le
+  retrait du fond : **lines** si au moins 90 % des pixels opaques ont un écart
+  max-min de canaux ≤ 24/255, ou si les 2 premiers clusters CIELAB couvrent au
+  moins 95 % des pixels opaques ; sinon **zones** (constantes
+  `QUASI_MONO_*` / `TWO_CLUSTER_*` documentées dans `bitmap.rs`) ;
+- `lines` traite chaque composante comme un réseau de traits, jamais comme un
+  aplat : squelette élagué des branches < 0,8 mm, épaisseur locale = 2 ×
+  distance échantillonnée, tronçons ≤ 0,9 mm en **run**, tronçons plus épais en
+  **satin** dont les rails sont les décalages ± épaisseur/2 du squelette (largeur
+  bornée à `satin_limit_mm`). Une zone locale durablement plus épaisse que
+  `satin_limit_mm` est signalée et reste en satin borné — aucun fill de toute la
+  composante ; un squelette dégénéré (masse compacte) retombe sur un satin borné
+  le long de l'axe principal ;
+- `zones` classe par tronçons les formes mixtes (bande fine + masse) et réserve
+  le **remplissage** aux masses épaisses homogènes, trous soustraits, angle
+  principal, base tatami et passe de contour.
+
+Les rails satin suivent toujours la forme réelle (contour apparié, anneau ou
+décalage de squelette), jamais la boîte englobante ; chaque colonne générée
+reste ≤ largeur locale + 1,5 mm. Le remplissage à trous émet un **JUMP explicite**
+entre intervalles disjoints d'une rangée et lors des transitions de rangée de
+plus de 2 mm : aucun segment fill consécutif ne dépasse la longueur de point
+prescrite.
 
 Ordre de piquage par couleur : satin → remplissage → contour, avec le plus
-proche voisin + 2-opt existant à l'intérieur de chaque passe. Les sous-couches et
-la compensation restent celles des générateurs et du preset tissu ; aucune
-nouvelle règle qualité. Le contrat de réponse est inchangé.
+proche voisin + 2-opt existant à l'intérieur de chaque passe (jamais entre passes
+ni entre couleurs). Les sous-couches et la compensation restent celles des
+générateurs et du preset tissu. Après assemblage, un **invariant dur** vérifie
+tout segment consécutif hors jump/trim (≤ `max_stitch_mm` + 0,5 mm) et tout
+segment satin (≤ `satin_limit_mm` + compensation + 1,0 mm) ; une violation est
+réparée par découpage/jump si possible, sinon la génération échoue en français
+avec la règle, le nombre de segments fautifs et le maximum mesuré. Le contrat de
+réponse reste inchangé.
 
 Paramètres multipart optionnels (valeurs par défaut entre parenthèses) :
 
+- `digitize_mode` : `auto` (**auto**) | `zones` | `lines` ;
 - `max_colors` : 2 à 16 (**8**) ;
 - `target_width_mm` : 20 à 360 mm (**100**) ;
 - `simplify_mm` : 0,1 à 1,5 mm (**0,4**). L'interface propose Faible 0,2,
@@ -112,12 +139,18 @@ Paramètres multipart optionnels (valeurs par défaut entre parenthèses) :
 - `background_mode` : `none` | `auto_borders` (**auto_borders**) | `color` ;
 - `background_color` : couleur `#rrggbb`, **obligatoire** en mode `color` ;
 - `background_tolerance` : 0 à 60 (**18**), distance Lab de sélection du fond ;
-- `background_scope` : `connected` (**connected**, zones reliées aux bords par
-  flood-fill 4-connecté) | `all` (toutes les zones de la couleur) ;
+- `background_scope` : `connected` (zones reliées aux bords par flood-fill
+  4-connecté) | `all` (toutes les zones de la couleur). Défaut dépendant du mode
+  résolu : **connected** en `zones`, **all** en `lines` ; l'interface propose
+  « Automatique (selon le mode) », qui omet le champ et laisse ce défaut
+  s'appliquer ;
 - `exclude_colors` : une ou plusieurs couleurs `#rrggbb` séparées par des
   virgules, retirées quelle que soit la portée.
 
-Un mode de fond qui ne retire rien produit un avertissement en français ; les
+Le fond retiré est toujours résumé dans les avertissements : mode, couleur
+détectée (ou `null`), portée et part des pixels opaques retirés. Un mode de fond
+qui ne retire rien produit un avertissement en français, et un retrait de plus de
+**95 %** des pixels opaques avertit explicitement sans échouer. Les
 micro-composantes sous **1 mm²** sont fusionnées dans le label voisin majoritaire
 ou écartées avec un comptage explicite.
 
@@ -127,6 +160,46 @@ côté. Les pixels d'alpha inférieur à 128 sont ignorés ; les pixels
 semi-transparents sont composés sur blanc. Formats acceptés : PNG et JPEG
 uniquement (pas de GIF, WebP, AVIF ni PDF) ; le **mode photo mélangé de type
 Sfumato reste hors périmètre**, comme l'édition manuelle des contours segmentés.
+
+### Moteur de numérisation interchangeable
+
+La numérisation (artwork → motif) passe par le trait
+`broderie_engine::digitizer::Digitizer` :
+
+```rust
+pub trait Digitizer: Send + Sync {
+    fn info(&self) -> DigitizerInfo;
+    fn digitize(&self, request: &DigitizeRequest<'_>) -> Result<Digitized, DigitizeError>;
+}
+```
+
+`DigitizeRequest` transporte le fichier brut (`bytes`), les `BitmapOptions` et le
+profil tissu ; `Digitized` renvoie le `Motif`, la trace `assignment`, les
+avertissements et la source reconnue (`bitmap` ou `svg`). Deux moteurs sont
+livrés : `ClassicDigitizer` (`classique`, pipeline historique, défaut) et
+`MoteurHDigitizer` (`moteur-h`, approche par surfaces : tatami à 45°, bordures
+satin, sous-couches médianes, trous et bandes satin). Le moteur H délègue
+les SVG au moteur classique ; l'API ne connaît que l'interface.
+
+Sélection :
+
+- champ multipart `digitizer` (alias `engine`) de `/api/generate` ;
+- fenêtre **Paramètres** de l'interface web (roue dentée en bas du volet
+  latéral, au-dessus du bouton de repli) : le
+  moteur choisi est conservé dans le stockage local du navigateur et envoyé
+  avec chaque génération ;
+- variable d'environnement `DIGITIZER` au démarrage du serveur (un identifiant
+  inconnu conserve le moteur par défaut et écrit un avertissement) ;
+- `GET /api/engines` liste les moteurs (`id`, `name`, `description`) et
+  `default_id` ; `/api/health` expose le moteur actif dans `digitizer`.
+
+Pour tester une autre implémentation : créer une structure qui implémente
+`Digitizer`, l'enregistrer avec `DigitizerRegistry::register` (registre local)
+ou l'ajouter à `DigitizerRegistry::with_builtins` (registre global), puis
+l'exercer via `registry().resolve(Some("mon-moteur"))` ou par l'API. Le moteur
+classique reste le défaut ; les tests du registre et de la sélection sont dans
+`crates/engine/tests/digitizer.rs`, ceux du moteur H dans
+`crates/engine/tests/moteur_h.rs`.
 
 ### Prérequis
 
@@ -177,10 +250,22 @@ broderie-api` + `npm --prefix apps/web run dev`.
 ### Tests
 
 ```bash
-cargo test --workspace                       # parité, DST octet-pour-octet, PES, studio, bitmap v2, API (116 tests)
-npm --prefix apps/web test                   # état du front (vitest)
+cargo test --workspace                       # parité, DST octet-pour-octet, PES, studio, bitmap v3, API (154 tests)
+npm --prefix apps/web test                   # état du front (vitest, 39 tests)
 python -m pytest                             # oracle Python : 70 tests attendus, verts
+
+# End-to-end Playwright : front compilé servi par le binaire Rust
+export PATH="$HOME/.cargo/bin:$PATH"         # si cargo n'est pas déjà dans le PATH
+(cd apps/web && npx playwright install chromium)   # une seule fois
+npm --prefix apps/web run test:e2e
 ```
+
+Les tests end-to-end couvrent le chargement de l'atelier, le choix persistant
+`classique`/`moteur-h` (le champ multipart réellement envoyé est vérifié), la
+génération d'un PNG avec Moteur H, puis le parcours SVG → contrôle qualité →
+téléchargement DST. Playwright démarre lui-même un serveur sur le port `8091`
+avec `WEB_DIR=apps/web/dist` ; le serveur de développement du port `8080` n'est
+pas touché.
 
 ### Lancer en local
 
@@ -197,9 +282,10 @@ PORT=8081 ./target/release/broderie-api.exe
 # $env:PORT=8081; .\target\release\broderie-api.exe
 ```
 
-Le binaire sert l'API (`/api/health`, `/api/presets`, `/api/demo-motif`,
-`/api/generate`, `/api/correct`, `/api/optimize`, `/api/compose`, `/api/edit`,
-`/api/export/dst`, `/api/export/pes`) **et** le frontend compilé. Les corps de
+Le binaire sert l'API (`/api/health`, `/api/engines`, `/api/presets`,
+`/api/demo-motif`, `/api/generate`, `/api/correct`, `/api/optimize`,
+`/api/compose`, `/api/edit`, `/api/export/dst`, `/api/export/pes`) **et** le
+frontend compilé. Les corps de
 requête JSON ou multipart sont plafonnés à **64 Mio** ; au-delà, l'API répond
 `413` avec un message français.
 `POST /api/compose` assemble des formes (rectangle, ellipse, étoile, cadre,

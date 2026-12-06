@@ -17,8 +17,9 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::routes::{
-    compose_handler, correct_handler, demo_handler, edit_handler, export_dst_handler,
-    export_pes_handler, generate_handler, health_handler, optimize_handler, presets_handler,
+    compose_handler, correct_handler, demo_handler, edit_handler, engines_handler,
+    export_dst_handler, export_pes_handler, generate_handler, health_handler, optimize_handler,
+    presets_handler,
 };
 
 /// Taille maximale d'une requête JSON ou multipart (motif complet renvoyé à
@@ -48,6 +49,7 @@ async fn payload_trop_volumineux(request: Request, next: Next) -> Response {
 pub fn api_router() -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/engines", get(engines_handler))
         .route("/presets", get(presets_handler))
         .route("/demo-motif", get(demo_handler))
         .route("/generate", post(generate_handler))

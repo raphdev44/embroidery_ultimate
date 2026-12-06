@@ -25,3 +25,8 @@ dist/
 pes_check.*
 /lib/*.png
 /Atelier de broderie.lnk
+
+# Playwright (tests end-to-end)
+/apps/web/test-results/
+/apps/web/playwright-report/
+/apps/web/blob-report/

@@ -37,7 +37,7 @@ export const DEFAULT_HOOP: HoopView = {
 export type ArtworkKind = "svg" | "image";
 
 export type BitmapBackgroundMode = "none" | "auto_borders" | "color";
-export type BitmapBackgroundScope = "connected" | "all";
+export type BitmapBackgroundScope = "auto" | "connected" | "all";
 
 /** Réglages de digitalisation d'une image raster. */
 export interface BitmapSettings {
@@ -59,7 +59,7 @@ export const BITMAP_SETTINGS_DEFAULTS: BitmapSettings = {
   backgroundMode: "auto_borders",
   backgroundColor: "#ffffff",
   backgroundTolerance: 18,
-  backgroundScope: "connected",
+  backgroundScope: "auto",
   excludeColors: "",
 };
 
@@ -77,6 +77,7 @@ export const BITMAP_BACKGROUND_MODES: { value: BitmapBackgroundMode; label: stri
 ];
 
 export const BITMAP_BACKGROUND_SCOPES: { value: BitmapBackgroundScope; label: string }[] = [
+  { value: "auto", label: "Automatique (selon le mode)" },
   { value: "connected", label: "Connectées aux bords" },
   { value: "all", label: "Toutes zones" },
 ];
@@ -393,6 +394,34 @@ export function savePreviewMode(
 
 export function togglePreviewMode(mode: PreviewMode): PreviewMode {
   return mode === "quick" ? "realistic" : "quick";
+}
+
+/** Moteur de numérisation actif, persisté localement. */
+export const ENGINE_STORAGE_KEY = "broderie.engine";
+
+/** Lit l'identifiant du moteur ; toute valeur invalide est ignorée. */
+export function loadEngine(
+  storage?: PreviewModeStorage | null,
+): string | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(ENGINE_STORAGE_KEY)?.trim() ?? "";
+    return /^[a-z0-9][a-z0-9_-]{0,31}$/i.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveEngine(
+  id: string,
+  storage?: PreviewModeStorage | null,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(ENGINE_STORAGE_KEY, id);
+  } catch {
+    // Stockage indisponible : le moteur reste en mémoire pour la session.
+  }
 }
 
 /** Palette technique du mode rapide, conservée par type de point. */

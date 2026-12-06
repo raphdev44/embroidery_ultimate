@@ -20,10 +20,12 @@
 //! passe, jamais entre passes.
 
 use crate::assign::{Assignment, GeneratedArtwork};
-use crate::bitmap::{BitmapArtwork, BitmapComponent, THIN_MAX_MM};
+use crate::bitmap::{
+    BitmapArtwork, BitmapComponent, DigitizeMode, MIXED_THIN_FRACTION, THIN_MAX_MM,
+};
 use crate::fill::UnderlayMode;
 use crate::geometry::distance;
-use crate::model::{Point, StitchObject};
+use crate::model::{Point, Stitch, StitchObject, StitchType};
 use crate::polygon::{fill_polygon_with_holes, polygon_area};
 use crate::presets::FabricProfile;
 use crate::run::generate_run;
@@ -53,9 +55,30 @@ enum Classification {
     Run,
     Satin,
     Fill,
+    /// Forme mixte (bande + masse) : tronçons de squelette classés par
+    /// épaisseur locale, sans remplissage de l'emprise globale.
+    Segments,
 }
 
-fn classify(component: &BitmapComponent, satin_limit_mm: f64) -> Classification {
+/// Décide le traitement d'une composante.
+///
+/// - `lines` : jamais de fill global ; tronçons run/satin le long du
+///   squelette, l'épaisseur locale bornant la largeur du satin.
+/// - `zones` : trait fin → run, bande/anneau → satin, forme épaisse
+///   **mixte** (allongée, avec au moins 25 % de pixels fins) → tronçons,
+///   masse compacte ou homogène → fill.
+fn classify(
+    component: &BitmapComponent,
+    satin_limit_mm: f64,
+    mode: DigitizeMode,
+) -> Classification {
+    if mode == DigitizeMode::Lines {
+        return if component.thickness_mm <= THIN_MAX_MM {
+            Classification::Run
+        } else {
+            Classification::Segments
+        };
+    }
     if component.thickness_mm <= THIN_MAX_MM {
         return Classification::Run;
     }
@@ -66,6 +89,13 @@ fn classify(component: &BitmapComponent, satin_limit_mm: f64) -> Classification 
     {
         return Classification::Satin;
     }
+    if component.thickness_mm > satin_limit_mm
+        && component.elongation >= SATIN_ELONGATION_MIN
+        && component.thin_fraction >= MIXED_THIN_FRACTION
+        && !component.skeleton.is_empty()
+    {
+        return Classification::Segments;
+    }
     Classification::Fill
 }
 
@@ -73,7 +103,7 @@ fn rgb_hex(color: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
 }
 
-fn clean_closed(points: &[Point]) -> Vec<Point> {
+pub(crate) fn clean_closed(points: &[Point]) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::with_capacity(points.len());
     for point in points {
         if out
@@ -91,12 +121,12 @@ fn clean_closed(points: &[Point]) -> Vec<Point> {
     out
 }
 
-fn polyline_length(points: &[Point]) -> f64 {
+pub(crate) fn polyline_length(points: &[Point]) -> f64 {
     points.windows(2).map(|w| distance(w[0], w[1])).sum()
 }
 
 /// Ré-échantillonne une polyligne à `count` points régulièrement espacés.
-fn resample_polyline(points: &[Point], count: usize) -> Vec<Point> {
+pub(crate) fn resample_polyline(points: &[Point], count: usize) -> Vec<Point> {
     let cleaned: Vec<Point> = {
         let mut out: Vec<Point> = Vec::with_capacity(points.len());
         for point in points {
@@ -147,7 +177,7 @@ fn resample_polyline(points: &[Point], count: usize) -> Vec<Point> {
 }
 
 /// Deux moitiés du contour extérieur (diamètre approché), appariées par arc.
-fn split_rails(outer: &[Point]) -> Option<(Vec<Point>, Vec<Point>, bool)> {
+pub(crate) fn split_rails(outer: &[Point]) -> Option<(Vec<Point>, Vec<Point>, bool)> {
     let contour = clean_closed(outer);
     if contour.len() < 3 {
         return None;
@@ -185,21 +215,54 @@ fn split_rails(outer: &[Point]) -> Option<(Vec<Point>, Vec<Point>, bool)> {
     }
     let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
     let (dx, dy) = (theta.cos(), theta.sin());
-    let mut i = 0usize;
-    let mut j = 0usize;
     let mut min_projection = f64::INFINITY;
     let mut max_projection = f64::NEG_INFINITY;
-    for (index, point) in sampled.iter().enumerate() {
+    for point in &sampled {
         let projection = point.0 * dx + point.1 * dy;
-        if projection < min_projection {
-            min_projection = projection;
-            i = index;
-        }
-        if projection > max_projection {
-            max_projection = projection;
-            j = index;
-        }
+        min_projection = min_projection.min(projection);
+        max_projection = max_projection.max(projection);
     }
+    // Un bout droit a plusieurs sommets à la même projection (les deux coins
+    // d'un rectangle). Choisir un seul coin couperait le ruban en diagonale et
+    // produirait des rails très écartés aux extrémités : on prend le milieu du
+    // segment d'extrémité.
+    let epsilon = ((max_projection - min_projection) * 0.002).max(0.02);
+    let mean_at = |limit: f64, maximum: bool| -> Option<usize> {
+        let points: Vec<Point> = sampled
+            .iter()
+            .copied()
+            .filter(|point| {
+                let projection = point.0 * dx + point.1 * dy;
+                if maximum {
+                    projection >= limit - epsilon
+                } else {
+                    projection <= limit + epsilon
+                }
+            })
+            .collect();
+        if points.is_empty() {
+            return None;
+        }
+        let center = (
+            points.iter().map(|point| point.0).sum::<f64>() / points.len() as f64,
+            points.iter().map(|point| point.1).sum::<f64>() / points.len() as f64,
+        );
+        sampled
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                distance(**a, center)
+                    .partial_cmp(&distance(**b, center))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index)
+    };
+    let Some(i) = mean_at(min_projection, false) else {
+        return None;
+    };
+    let Some(j) = mean_at(max_projection, true) else {
+        return None;
+    };
     if i == j {
         return None;
     }
@@ -232,7 +295,10 @@ fn split_rails(outer: &[Point]) -> Option<(Vec<Point>, Vec<Point>, bool)> {
 }
 
 /// Rails d'un anneau : contour extérieur + plus grand trou, appariés par arc.
-fn ring_rails(outer: &[Point], hole: &[Point]) -> Option<(Vec<Point>, Vec<Point>, bool)> {
+pub(crate) fn ring_rails(
+    outer: &[Point],
+    hole: &[Point],
+) -> Option<(Vec<Point>, Vec<Point>, bool)> {
     let outer = clean_closed(outer);
     let mut hole = clean_closed(hole);
     if outer.len() < 8 || hole.len() < 8 {
@@ -245,25 +311,40 @@ fn ring_rails(outer: &[Point], hole: &[Point]) -> Option<(Vec<Point>, Vec<Point>
         / SATIN_POINT_SPACING_MM)
         .ceil()
         .clamp(16.0, 512.0) as usize;
-    let outer = resample_polyline(&outer, count);
-    let mut hole = resample_polyline(&hole, count);
+    // Ferme explicitement les deux contours avant ré-échantillonnage : sans
+    // l'arête de fermeture, les deux périmètres ne sont pas parcourus sur la
+    // même fraction et les points ne se font plus face.
+    let mut outer_closed = outer.clone();
+    outer_closed.push(outer[0]);
+    let mut hole_closed = hole.clone();
+    hole_closed.push(hole[0]);
+    let mut outer = resample_polyline(&outer_closed, count + 1);
+    let mut hole = resample_polyline(&hole_closed, count + 1);
+    outer.pop();
+    hole.pop();
 
-    // Aligne le départ du trou sur le point du contour extérieur le plus proche.
-    let mut best = 0usize;
-    let mut best_distance = f64::INFINITY;
-    for (index, point) in hole.iter().enumerate() {
-        let d = distance(*point, outer[0]);
-        if d < best_distance {
-            best_distance = d;
-            best = index;
+    // Aligne le trou sur le contour extérieur en cherchant l'offset d'indice
+    // qui minimise la largeur moyenne : un décalage d'index est une rotation
+    // angulaire constante, et la paire radiale est la plus étroite. Sans cette
+    // recherche, un anneau peut être apparié en biais et produire des segments
+    // satin en travers du trou.
+    let mut best_offset = 0usize;
+    let mut best_score = f64::INFINITY;
+    for offset in 0..count {
+        let score: f64 = (0..count)
+            .map(|index| distance(outer[index], hole[(index + offset) % count]))
+            .sum();
+        if score < best_score {
+            best_score = score;
+            best_offset = offset;
         }
     }
-    hole.rotate_left(best);
+    hole.rotate_left(best_offset);
     Some((outer, hole, true))
 }
 
 /// Retire les extrémités où la colonne est plus étroite que 0,8 mm.
-fn trim_rails(rail_a: &[Point], rail_b: &[Point]) -> Option<(Vec<Point>, Vec<Point>)> {
+pub(crate) fn trim_rails(rail_a: &[Point], rail_b: &[Point]) -> Option<(Vec<Point>, Vec<Point>)> {
     let widths: Vec<f64> = rail_a
         .iter()
         .zip(rail_b.iter())
@@ -271,10 +352,30 @@ fn trim_rails(rail_a: &[Point], rail_b: &[Point]) -> Option<(Vec<Point>, Vec<Poi
         .collect();
     let first = widths.iter().position(|w| *w >= SATIN_MIN_WIDTH_MM)?;
     let last = widths.iter().rposition(|w| *w >= SATIN_MIN_WIDTH_MM)?;
-    if last <= first + 1 {
+    if last < first + 1 {
         return None;
     }
     Some((rail_a[first..=last].to_vec(), rail_b[first..=last].to_vec()))
+}
+
+/// Retire un demi-millimètre aux deux extrémités d'un axe : les extrémités
+/// du squelette touchent parfois le bord de la forme, et un run ne doit pas
+/// démarrer sur le périmètre.
+fn trim_axis_ends(points: &[Point], margin_mm: f64) -> Vec<Point> {
+    let Some(first) = points.first().copied() else {
+        return Vec::new();
+    };
+    let last = *points.last().expect("au moins un point");
+    let trimmed: Vec<Point> = points
+        .iter()
+        .copied()
+        .filter(|point| distance(*point, first) > margin_mm && distance(*point, last) > margin_mm)
+        .collect();
+    if trimmed.len() >= 2 {
+        trimmed
+    } else {
+        points.to_vec()
+    }
 }
 
 /// Ligne axiale de repli quand le squelette n'a produit aucune branche.
@@ -315,7 +416,7 @@ fn axis_fallback(outer: &[Point]) -> Vec<Point> {
     ]
 }
 
-fn largest_hole(component: &BitmapComponent) -> Option<&Vec<Point>> {
+pub(crate) fn largest_hole(component: &BitmapComponent) -> Option<&Vec<Point>> {
     component.holes.iter().max_by(|a, b| {
         polygon_area(a)
             .abs()
@@ -324,23 +425,276 @@ fn largest_hole(component: &BitmapComponent) -> Option<&Vec<Point>> {
     })
 }
 
+/// Lisse l'épaisseur locale le long du squelette (moyenne glissante ±2 points).
+fn smooth_thickness(values: &[f64]) -> Vec<f64> {
+    if values.len() < 3 {
+        return values.to_vec();
+    }
+    let mut out = vec![0.0; values.len()];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let low = index.saturating_sub(2);
+        let high = (index + 2).min(values.len() - 1);
+        let sum: f64 = values[low..=high].iter().sum();
+        *slot = sum / (high - low + 1) as f64;
+    }
+    out
+}
+
+/// Ré-échantillonne une polyligne à `step` mm en interpolant la mesure
+/// (épaisseur) portée par ses sommets.
+fn resample_measured_path(points: &[Point], values: &[f64], step: f64) -> (Vec<Point>, Vec<f64>) {
+    let count = points.len().min(values.len());
+    if count < 2 || step <= 0.0 {
+        return (points[..count].to_vec(), values[..count].to_vec());
+    }
+    let points = &points[..count];
+    let values = &values[..count];
+    let total = polyline_length(points);
+    if total <= 1e-9 {
+        return (points.to_vec(), values.to_vec());
+    }
+    let mut cumulative = vec![0.0; points.len()];
+    for index in 1..points.len() {
+        cumulative[index] = cumulative[index - 1] + distance(points[index - 1], points[index]);
+    }
+    let samples = (total / step).ceil().max(1.0) as usize;
+    let mut out_points = Vec::with_capacity(samples + 1);
+    let mut out_values = Vec::with_capacity(samples + 1);
+    let mut segment = 0usize;
+    for index in 0..=samples {
+        let target = total * index as f64 / samples as f64;
+        while segment + 2 < cumulative.len() && cumulative[segment + 1] < target {
+            segment += 1;
+        }
+        let length = cumulative[segment + 1] - cumulative[segment];
+        let t = if length <= 0.0 {
+            0.0
+        } else {
+            ((target - cumulative[segment]) / length).clamp(0.0, 1.0)
+        };
+        let a = points[segment];
+        let b = points[segment + 1];
+        out_points.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        out_values.push(values[segment] + (values[segment + 1] - values[segment]) * t);
+    }
+    (out_points, out_values)
+}
+
+fn push_thickness_segment(
+    segments: &mut Vec<(Vec<Point>, Vec<f64>)>,
+    path: &[Point],
+    thickness: &[f64],
+    start: usize,
+    end: usize,
+) {
+    if end <= start + 1 {
+        return;
+    }
+    let points = path[start..end].to_vec();
+    if polyline_length(&points) < 0.5 {
+        return;
+    }
+    segments.push((points, thickness[start..end].to_vec()));
+}
+
+/// Découpe une branche de squelette en tronçons d'épaisseur homogène.
+///
+/// La classe est binaire : trait fin (≤ 0,9 mm) ou satin. L'épaisseur est
+/// lissée par une fenêtre glissante de 5 points pour absorber les oscillations
+/// de la transformée de distance ; un changement de classe ouvre un tronçon.
+fn split_thickness_segments(path: &[Point], thickness: &[f64]) -> Vec<(Vec<Point>, Vec<f64>)> {
+    // Ré-échantillonnage régulier à 0,4 mm : le profil d'épaisseur lu au pixel
+    // du squelette est conservé, les changements de classe deviennent des
+    // tronçons exploitables même sur un long tronc droit.
+    let (resampled_path, resampled_thickness) = resample_measured_path(path, thickness, 0.4);
+    let path = resampled_path.as_slice();
+    let thickness = resampled_thickness.as_slice();
+    let count = path.len().min(thickness.len());
+    if count < 2 {
+        return Vec::new();
+    }
+    let smoothed = smooth_thickness(&thickness[..count]);
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut thin = smoothed[0] <= THIN_MAX_MM;
+    for index in 1..count {
+        let is_thin = smoothed[index] <= THIN_MAX_MM;
+        // Un virage très fermé (épine de squelette, fourche repliée) rompt le
+        // tronçon : sans cela les rails satin se croisent et un segment peut
+        // traverser toute la forme.
+        let mut sharp_turn = false;
+        if index + 1 < count {
+            let (ax, ay) = (
+                path[index].0 - path[index - 1].0,
+                path[index].1 - path[index - 1].1,
+            );
+            let (bx, by) = (
+                path[index + 1].0 - path[index].0,
+                path[index + 1].1 - path[index].1,
+            );
+            let (na, nb) = (ax.hypot(ay), bx.hypot(by));
+            if na > 1e-9 && nb > 1e-9 {
+                let cosine = ((ax * bx + ay * by) / (na * nb)).clamp(-1.0, 1.0);
+                sharp_turn = cosine.acos().to_degrees() > 80.0;
+            }
+        }
+        if is_thin != thin || sharp_turn {
+            push_thickness_segment(&mut segments, &path[..count], &smoothed, start, index);
+            start = index;
+            thin = is_thin;
+        }
+    }
+    push_thickness_segment(&mut segments, &path[..count], &smoothed, start, count);
+    segments
+}
+
+/// Rails satin d'un tronçon = décalage du squelette de ± épaisseur locale / 2,
+/// borné à [0,4 ; satin_limit / 2] : la largeur ne dépasse jamais la limite
+/// satin, et aucun rail ne provient de la boîte englobante.
+pub(crate) fn skeleton_rails(
+    points: &[Point],
+    thickness: &[f64],
+    satin_limit_mm: f64,
+) -> Option<(Vec<Point>, Vec<Point>)> {
+    if points.len() < 2 || points.len() != thickness.len() {
+        return None;
+    }
+    let mut rail_a = Vec::with_capacity(points.len());
+    let mut rail_b = Vec::with_capacity(points.len());
+    for (index, point) in points.iter().enumerate() {
+        let previous = points[index.saturating_sub(1)];
+        let next = points[(index + 1).min(points.len() - 1)];
+        // Lisse localement la direction (moyenne des voisins) : le squelette
+        // au pas du pixel alterne les diagonales et ferait osciller la normale.
+        let before = points[index.saturating_sub(2)];
+        let after = points[(index + 2).min(points.len() - 1)];
+        let smooth_previous = ((previous.0 + before.0) / 2.0, (previous.1 + before.1) / 2.0);
+        let smooth_next = ((next.0 + after.0) / 2.0, (next.1 + after.1) / 2.0);
+        let (dx, dy) = (
+            smooth_next.0 - smooth_previous.0,
+            smooth_next.1 - smooth_previous.1,
+        );
+        let norm = dx.hypot(dy);
+        if norm <= 1e-9 {
+            continue;
+        }
+        let (nx, ny) = (-dy / norm, dx / norm);
+        let half = (thickness[index] / 2.0).clamp(0.4, satin_limit_mm / 2.0);
+        rail_a.push((point.0 + nx * half, point.1 + ny * half));
+        rail_b.push((point.0 - nx * half, point.1 - ny * half));
+    }
+    if rail_a.len() < 2 {
+        None
+    } else {
+        Some((rail_a, rail_b))
+    }
+}
+
+/// Génère les tronçons d'une forme mixte ou d'un réseau de traits.
+fn assign_segments(
+    component: &BitmapComponent,
+    color_index: u32,
+    satin_limit_mm: f64,
+    warnings: &mut Vec<String>,
+) -> Vec<StitchObject> {
+    let mut run_stitches: Vec<Stitch> = Vec::new();
+    let mut satin_objects: Vec<StitchObject> = Vec::new();
+    let mut thick_warned = false;
+
+    for (path, thickness) in component
+        .skeleton
+        .iter()
+        .zip(component.skeleton_thickness.iter())
+    {
+        for (segment, segment_thickness) in split_thickness_segments(path, thickness) {
+            let mean =
+                segment_thickness.iter().sum::<f64>() / segment_thickness.len().max(1) as f64;
+            if mean <= THIN_MAX_MM {
+                match generate_run(&segment, RUN_SPACING_MM, color_index) {
+                    Ok(run) if !run.is_empty() => {
+                        if let (Some(last), Some(first)) = (run_stitches.last(), run.first()) {
+                            let gap = distance((last.x, last.y), (first.x, first.y));
+                            if gap > 0.5 {
+                                run_stitches.push(Stitch {
+                                    x: first.x,
+                                    y: first.y,
+                                    length: gap,
+                                    jump: gap,
+                                    stitch_type: crate::model::StitchType::Jump,
+                                    color_index,
+                                    ..Stitch::default()
+                                });
+                            }
+                        }
+                        run_stitches.extend(run);
+                    }
+                    Ok(_) => {}
+                    Err(err) => warnings.push(format!("Run de tronçon ignoré : {err}")),
+                }
+                continue;
+            }
+
+            let peak = segment_thickness
+                .iter()
+                .fold(0.0f64, |accumulator, value| accumulator.max(*value));
+            if peak > satin_limit_mm + 1e-6 && !thick_warned {
+                warnings.push(format!(
+                    "Zone locale de {peak:.1} mm supérieure à la limite satin ({satin_limit_mm:.1} mm) : satin borné, pas de remplissage local en v3."
+                ));
+                thick_warned = true;
+            }
+            let Some((rail_a, rail_b)) =
+                skeleton_rails(&segment, &segment_thickness, satin_limit_mm)
+            else {
+                continue;
+            };
+            let Some((rail_a, rail_b)) = trim_rails(&rail_a, &rail_b) else {
+                continue;
+            };
+            let width = mean.clamp(SATIN_MIN_WIDTH_MM, satin_limit_mm);
+            match generate_satin(
+                &rail_a,
+                &rail_b,
+                Some(width),
+                SATIN_POINT_SPACING_MM,
+                color_index,
+            ) {
+                Ok(stitches) if !stitches.is_empty() => {
+                    satin_objects.push(StitchObject::new(stitches, color_index, "satin-troncon"))
+                }
+                Ok(_) => {}
+                Err(err) => warnings.push(format!("Satin de tronçon impossible : {err}")),
+            }
+        }
+    }
+
+    let mut objects = Vec::new();
+    if !run_stitches.is_empty() {
+        objects.push(StitchObject::new(run_stitches, color_index, "run-troncon"));
+    }
+    objects.extend(satin_objects);
+    objects
+}
+
 /// Génère les objets d'une composante et met à jour l'aire remplie.
 fn assign_component(
     component: &BitmapComponent,
     color_index: u32,
     fabric: &FabricProfile,
     satin_limit_mm: f64,
+    mode: DigitizeMode,
     warnings: &mut Vec<String>,
     filled_area: &mut f64,
 ) -> (Classification, Vec<StitchObject>) {
     let mut objects = Vec::new();
-    let classification = classify(component, satin_limit_mm);
+    let classification = classify(component, satin_limit_mm, mode);
     match classification {
         Classification::Run => {
-            // Axe médian : plus stable que le maillage d'un amincissement sur
-            // les traits courbes, il est obtenu en appariant les deux moitiés
-            // du contour puis en prenant leurs milieux. Le squelette Zhang-Suen
-            // reste le repli quand l'appariement échoue.
+            // Axe médian : le milieu des deux moitiés de contour appariées est
+            // plus stable qu'un amincissement sur une bande de quelques pixels
+            // (le run reste strictement intérieur, jamais sur le périmètre).
+            // Le squelette Zhang-Suen sert de repli et aux tronçons en mode
+            // lignes.
             let mut paths: Vec<Vec<Point>> = Vec::new();
             if let Some((rail_a, rail_b, _)) = split_rails(&component.outer) {
                 let mut middle: Vec<Point> = rail_a
@@ -348,8 +702,8 @@ fn assign_component(
                     .zip(rail_b.iter())
                     .map(|(a, b)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0))
                     .collect();
-                // Les rails partagent leurs extrémités : on retire un demi-mm à
-                // chaque bout pour que le run ne démarre pas sur le contour.
+                // Les rails partagent leurs extrémités : on retire un
+                // demi-mm à chaque bout pour ne pas démarrer sur le contour.
                 if middle.len() > 4 {
                     let first = middle[0];
                     let last = middle[middle.len() - 1];
@@ -385,7 +739,8 @@ fn assign_component(
             // reliés par un saut déclaré, jamais par un trait hors du motif.
             let mut stitches: Vec<crate::model::Stitch> = Vec::new();
             for path in &paths {
-                match generate_run(path, RUN_SPACING_MM, color_index) {
+                let axis_owned = trim_axis_ends(path, 0.5);
+                match generate_run(&axis_owned, RUN_SPACING_MM, color_index) {
                     Ok(run) if !run.is_empty() => {
                         if let (Some(last), Some(first)) = (stitches.last(), run.first()) {
                             let gap = distance((last.x, last.y), (first.x, first.y));
@@ -445,6 +800,46 @@ fn assign_component(
                         .to_string(),
                 ),
             }
+        }
+        Classification::Segments => {
+            let mut produced = assign_segments(component, color_index, satin_limit_mm, warnings);
+            if produced.is_empty() {
+                // Squelette dégénéré (masse compacte : un carré plein n'a pas
+                // d'axe médian exploitable). Repli borné sur l'axe principal,
+                // jamais un fill de toute l'emprise en mode lignes.
+                let axis = axis_fallback(&component.outer);
+                if axis.len() >= 2 {
+                    let thickness = vec![component.thickness_mm; axis.len()];
+                    if let Some((rail_a, rail_b)) =
+                        skeleton_rails(&axis, &thickness, satin_limit_mm)
+                            .and_then(|(a, b)| trim_rails(&a, &b))
+                    {
+                        let width = component
+                            .thickness_mm
+                            .clamp(SATIN_MIN_WIDTH_MM, satin_limit_mm);
+                        if let Ok(stitches) = generate_satin(
+                            &rail_a,
+                            &rail_b,
+                            Some(width),
+                            SATIN_POINT_SPACING_MM,
+                            color_index,
+                        ) {
+                            if !stitches.is_empty() {
+                                produced.push(StitchObject::new(
+                                    stitches,
+                                    color_index,
+                                    "satin-repli",
+                                ));
+                            }
+                        }
+                    }
+                }
+                warnings.push(
+                    "Aucun tronçon de squelette exploitable : satin borné sur l'axe principal (repli, aucun fill de l'emprise globale)."
+                        .to_string(),
+                );
+            }
+            objects.extend(produced);
         }
         Classification::Fill => {
             let underlay = UnderlayMode::from_str(fabric.underlay);
@@ -518,6 +913,12 @@ fn reason_for(
             "Surface de {:.2} mm d'épaisseur (allongement {:.1}) : remplissage tatami à {:.0}°, trous soustraits.",
             component.thickness_mm, component.elongation, component.angle_deg
         ),
+        Classification::Segments => format!(
+            "Forme mixte de {:.2} mm au plus (allongement {:.1}, {:.0} % de pixels fins) : tronçons de squelette classés run/satin par épaisseur locale.",
+            component.thickness_mm,
+            component.elongation,
+            component.thin_fraction * 100.0
+        ),
     }
 }
 
@@ -552,6 +953,7 @@ pub fn assign_bitmap(
             color_index,
             fabric,
             satin_limit_mm,
+            artwork.digitize_mode,
             warnings,
             &mut area_mm2,
         );
@@ -559,14 +961,16 @@ pub fn assign_bitmap(
             continue;
         }
 
-        let pass = match classification {
-            Classification::Satin => Pass::Satin,
-            Classification::Fill => Pass::Fill,
-            Classification::Run => Pass::Satin,
-        };
         for object in produced {
-            let is_outline = object.name.contains("contour");
-            let group_pass = if is_outline { Pass::Outline } else { pass };
+            // L'ordre est porté par le nom de l'objet : contour -> outline,
+            // remplissage -> fill, tout le reste (satin et run) en premier.
+            let group_pass = if object.name.contains("contour") {
+                Pass::Outline
+            } else if object.name.contains("fill") {
+                Pass::Fill
+            } else {
+                Pass::Satin
+            };
             match objects_by_group
                 .iter_mut()
                 .find(|(color, existing, _)| *color == color_index && *existing == group_pass)
@@ -580,7 +984,7 @@ pub fn assign_bitmap(
             element: format!("composante-{}", index + 1),
             stitch_type: match classification {
                 Classification::Run => "run",
-                Classification::Satin => "satin",
+                Classification::Satin | Classification::Segments => "satin",
                 Classification::Fill => "fill",
             }
             .to_string(),
@@ -618,4 +1022,89 @@ pub fn assign_bitmap(
         warnings: warnings.to_vec(),
         area_mm2,
     }
+}
+
+/// Vérifie l'invariant dur de génération bitmap, après assemblage.
+///
+/// Règles :
+/// - tout segment consécutif hors saut/coupe mesure au plus
+///   `max_stitch_mm + 0,5` ;
+/// - tout segment satin mesure au plus `satin_limit_mm + compensation + 1,0`.
+///
+/// Réparation : seuls les segments consécutifs de même type run/fill trop
+/// longs sont découpés en sous-points (aucune règle qualité n'est assouplie).
+/// Si une violation subsiste (typiquement un satin plus large que la limite),
+/// la génération échoue avec un message français chiffré.
+pub fn enforce_stitch_invariant(
+    stitches: &mut Vec<Stitch>,
+    max_stitch_mm: f64,
+    satin_limit_mm: f64,
+) -> Result<usize, String> {
+    if stitches.len() < 2 {
+        return Ok(0);
+    }
+    let max_plain = max_stitch_mm + 0.5;
+    let original = std::mem::take(stitches);
+    let mut output: Vec<Stitch> = Vec::with_capacity(original.len());
+    output.push(original[0].clone());
+    let mut repaired = 0usize;
+    for next in original.iter().skip(1) {
+        let previous = output.last().expect("au moins un point").clone();
+        let gap = distance((previous.x, previous.y), (next.x, next.y));
+        let plain = previous.color_index == next.color_index
+            && !matches!(previous.stitch_type, StitchType::Jump | StitchType::Trim)
+            && !matches!(next.stitch_type, StitchType::Jump | StitchType::Trim);
+        let splittable = plain
+            && gap > max_plain
+            && previous.stitch_type == next.stitch_type
+            && matches!(previous.stitch_type, StitchType::Run | StitchType::Fill);
+        if splittable {
+            let count = (gap / max_stitch_mm).ceil() as usize;
+            for step in 1..count {
+                let t = step as f64 / count as f64;
+                let mut inserted = previous.clone();
+                inserted.x = previous.x + (next.x - previous.x) * t;
+                inserted.y = previous.y + (next.y - previous.y) * t;
+                inserted.length = gap / count as f64;
+                output.push(inserted);
+                repaired += 1;
+            }
+        }
+        output.push(next.clone());
+    }
+    *stitches = output;
+
+    let mut faulty = 0usize;
+    let mut satin_faulty = 0usize;
+    let mut max_measured = 0.0f64;
+    for pair in stitches.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        // Un changement de couleur est un arrêt machine : ce n'est pas un
+        // segment de couture continu.
+        if a.color_index != b.color_index
+            || matches!(a.stitch_type, StitchType::Jump | StitchType::Trim)
+            || matches!(b.stitch_type, StitchType::Jump | StitchType::Trim)
+        {
+            continue;
+        }
+        let gap = distance((a.x, a.y), (b.x, b.y));
+        let mut violated = gap > max_plain;
+        if a.stitch_type == StitchType::Satin && b.stitch_type == StitchType::Satin {
+            let compensation = a.pull_compensation_mm.max(b.pull_compensation_mm);
+            if gap > satin_limit_mm + compensation + 1.0 {
+                violated = true;
+                satin_faulty += 1;
+            }
+        }
+        if violated {
+            faulty += 1;
+            max_measured = max_measured.max(gap);
+        }
+    }
+    if faulty > 0 {
+        return Err(format!(
+            "Génération refusée par l'invariant de points : {faulty} segment(s) hors saut/coupe dépassent la limite ({max_measured:.2} mm mesuré ; {max_plain:.2} mm autorisé hors satin, satin ≤ limite + compensation + 1 mm ; {satin_faulty} segment(s) satin fautif(s))."
+        ));
+    }
+    Ok(repaired)
 }

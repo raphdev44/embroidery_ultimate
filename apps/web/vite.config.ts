@@ -26,5 +26,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Les specs Playwright vivent dans e2e/ et ne doivent pas être chargées par
+    // Vitest (elles importent @playwright/test et démarrent un serveur).
+    include: ["src/**/*.test.ts"],
   },
 });

@@ -250,19 +250,77 @@ function drawWeave(
   ctx.save();
   roundedRectPath(ctx, opening, Math.min(opening.width, opening.height) * 0.09);
   ctx.clip();
-  ctx.globalAlpha = alpha;
-  ctx.lineWidth = 0.6 / scale;
-  ctx.strokeStyle = "rgba(58, 46, 34, 0.55)";
-  ctx.beginPath();
+  const threads = new Path2D();
   for (let x = opening.x; x <= right + 0.001; x += pitch) {
-    ctx.moveTo(x, opening.y);
-    ctx.lineTo(x, bottom);
+    threads.moveTo(x, opening.y);
+    threads.lineTo(x, bottom);
   }
   for (let y = opening.y; y <= bottom + 0.001; y += pitch) {
-    ctx.moveTo(opening.x, y);
-    ctx.lineTo(right, y);
+    threads.moveTo(opening.x, y);
+    threads.lineTo(right, y);
   }
-  ctx.stroke();
+
+  // Sillon sombre entre les fils, puis arête éclairée : la trame lit comme du
+  // tissu relief au lieu de simples lignes à plat.
+  ctx.globalAlpha = alpha;
+  ctx.lineWidth = 0.62 / scale;
+  ctx.strokeStyle = "rgba(48, 38, 27, 0.5)";
+  ctx.stroke(threads);
+  ctx.save();
+  ctx.translate(-0.42 / scale, -0.42 / scale);
+  ctx.globalAlpha = alpha * 0.55;
+  ctx.lineWidth = 0.3 / scale;
+  ctx.strokeStyle = "rgba(255, 252, 244, 0.28)";
+  ctx.stroke(threads);
+  ctx.restore();
+  ctx.restore();
+}
+
+let grainCanvas: HTMLCanvasElement | null = null;
+
+/** Grain de tissu déterministe (bruit fin), mis en cache une fois. */
+function grainTile(): HTMLCanvasElement {
+  if (grainCanvas) return grainCanvas;
+  const tile = document.createElement("canvas");
+  tile.width = 96;
+  tile.height = 96;
+  const ctx = tile.getContext("2d");
+  if (ctx) {
+    let seed = 0x9e3779b9;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    for (let i = 0; i < 3600; i += 1) {
+      const x = Math.floor(random() * 96);
+      const y = Math.floor(random() * 96);
+      const light = random() > 0.5;
+      ctx.fillStyle = light
+        ? `rgba(255, 252, 245, ${0.04 + random() * 0.1})`
+        : `rgba(40, 31, 22, ${0.03 + random() * 0.09})`;
+      ctx.fillRect(x, y, 1, 1);
+    }
+  }
+  grainCanvas = tile;
+  return tile;
+}
+
+/** Grain textile par-dessus la trame, à l'échelle du millimètre. */
+function drawGrain(
+  ctx: CanvasRenderingContext2D,
+  opening: Rect,
+  scale: number,
+): void {
+  if (scale < 2.5) return;
+  const pattern = ctx.createPattern(grainTile(), "repeat");
+  if (!pattern) return;
+  pattern.setTransform(new DOMMatrix([0.055, 0, 0, 0.055, 0, 0]));
+  ctx.save();
+  roundedRectPath(ctx, opening, Math.min(opening.width, opening.height) * 0.09);
+  ctx.clip();
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = pattern;
+  ctx.fill();
   ctx.restore();
 }
 
@@ -320,6 +378,7 @@ function drawHoop(
   ctx.fillStyle = fabricColor;
   ctx.fill();
   if (weavePitchMm > 0) drawWeave(ctx, geometry, weavePitchMm, scale);
+  drawGrain(ctx, opening, scale);
 
   // Le dégradé d'ombre reprend le tracé de l'ouverture (la trame l'a remplacé).
   roundedRectPath(ctx, opening, Math.min(opening.width, opening.height) * 0.09);
@@ -555,79 +614,229 @@ function drawQuickStitches(
   ctx.restore();
 }
 
-interface ThreadLayer {
-  all: Map<string, Path2D>;
-  shiny: Map<string, Path2D>;
+interface ThreadBucket {
+  path: Path2D;
+  fibers: Path2D;
+  color: string;
+  tone: number;
+  gloss: number;
 }
 
-/** Segments du mode réaliste, groupés par couleur de fil puis par famille. */
+interface ThreadLayer {
+  buckets: ThreadBucket[];
+}
+
+/** Variations de teinte d'un même fil : trois tons discrets, stables par point. */
+const THREAD_TONES = [0.93, 0.985, 1.04];
+/** Lumière de l'atelier : haut-gauche, légèrement frontale. */
+const LIGHT_X = -0.55;
+const LIGHT_Y = -0.83;
+
+function hashUnit(value: number): number {
+  const raw = Math.sin(value * 12.9898 + 78.233) * 43758.5453;
+  return raw - Math.floor(raw);
+}
+
+function rgbChannels(color: string): [number, number, number] | null {
+  const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim());
+  if (!match) return null;
+  const hex =
+    match[1].length === 3
+      ? match[1]
+          .split("")
+          .map((part) => part + part)
+          .join("")
+      : match[1];
+  return [
+    Number.parseInt(hex.slice(0, 2), 16),
+    Number.parseInt(hex.slice(2, 4), 16),
+    Number.parseInt(hex.slice(4, 6), 16),
+  ];
+}
+
+/** Multiplie la luminosité d'un fil (ombres et cœurs de mèche). */
+function shadeColor(color: string, factor: number): string {
+  const channels = rgbChannels(color);
+  if (!channels) return color;
+  const hex = (value: number) =>
+    Math.max(0, Math.min(255, Math.round(value))).toString(16).padStart(2, "0");
+  return `#${hex(channels[0] * factor)}${hex(channels[1] * factor)}${hex(channels[2] * factor)}`;
+}
+
+/** Mélange un fil vers le blanc (brillance des fibres). */
+function whitenColor(color: string, amount: number): string {
+  const channels = rgbChannels(color);
+  if (!channels) return color;
+  const ratio = Math.max(0, Math.min(1, amount));
+  const hex = (value: number) => Math.round(value).toString(16).padStart(2, "0");
+  return `#${hex(channels[0] + (255 - channels[0]) * ratio)}${hex(
+    channels[1] + (255 - channels[1]) * ratio,
+  )}${hex(channels[2] + (255 - channels[2]) * ratio)}`;
+}
+
+/** Léger adoucissement de la teinte : un fil réel n'est jamais un aplat pur. */
+function softenThreadColor(color: string): string {
+  const channels = rgbChannels(color);
+  if (!channels) return color;
+  const [r, g, b] = channels;
+  const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+  const mix = (value: number) => Math.round(value + (luminance - value) * 0.06);
+  const hex = (value: number) => value.toString(16).padStart(2, "0");
+  return `#${hex(mix(r))}${hex(mix(g))}${hex(mix(b))}`;
+}
+
+/**
+ * Segments du mode réaliste, groupés par couleur, ton et brillance. Chaque
+ * segment est ensuite rendu en plusieurs passes (ombre, bord, cœur, reflet,
+ * fibres) pour donner l'épaisseur et le lustre d'un fil de soie ou de coton.
+ */
 function buildThreadPaths(
   motif: Motif,
   assignment: Assignment[],
   from: number,
   to: number,
+  detailScale = 0,
 ): ThreadLayer {
-  const all = new Map<string, Path2D>();
-  const shiny = new Map<string, Path2D>();
+  const buckets = new Map<string, ThreadBucket>();
+  const colors = new Map<number, string>();
+
   for (let i = Math.max(1, from); i < to; i += 1) {
     const previous = motif.stitches[i - 1];
     const current = motif.stitches[i];
     if (current.stitch_type === "jump" || current.stitch_type === "trim") continue;
-    if (previous.stitch_type === "jump") continue;
-    const color = stitchColor(current, assignment, "realistic");
-    let path = all.get(color);
-    if (!path) {
-      path = new Path2D();
-      all.set(color, path);
+    if (previous.stitch_type === "jump" || previous.stitch_type === "trim") continue;
+
+    let color = colors.get(current.color_index);
+    if (color === undefined) {
+      color = softenThreadColor(stitchColor(current, assignment, "realistic"));
+      colors.set(current.color_index, color);
     }
-    path.moveTo(previous.x, previous.y);
-    path.lineTo(current.x, current.y);
-    if (current.stitch_type === "satin" || current.stitch_type === "fill") {
-      let gloss = shiny.get(color);
-      if (!gloss) {
-        gloss = new Path2D();
-        shiny.set(color, gloss);
+
+    const dx = current.x - previous.x;
+    const dy = current.y - previous.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1e-6) continue;
+    const nx = -dy / length;
+    const ny = dx / length;
+    const gloss = Math.abs(nx * LIGHT_X + ny * LIGHT_Y) > 0.55 ? 1 : 0;
+    // Tons par petits groupes de points : une variation lente le long de la
+    // colonne (lustre de soie) plutôt qu'un bruit point par point.
+    const tone = Math.floor(hashUnit(Math.floor(i / 7) * 0.731 + 3.1) * THREAD_TONES.length);
+    const key = `${color}|${tone}|${gloss}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { path: new Path2D(), fibers: new Path2D(), color, tone, gloss };
+      buckets.set(key, bucket);
+    }
+    bucket.path.moveTo(previous.x, previous.y);
+    bucket.path.lineTo(current.x, current.y);
+
+    // Zoom rapproché : fines stries obliques qui lisent comme la torsion du
+    // fil. Inutile (et invisible) quand le fil fait moins de ~2 px.
+    if (detailScale >= 7 && length > 0.15) {
+      const steps = Math.min(28, Math.max(1, Math.floor(length / 0.5)));
+      const ux = dx / length;
+      const uy = dy / length;
+      let tx = ux * 0.86 + nx * 0.5;
+      let ty = uy * 0.86 + ny * 0.5;
+      const tn = Math.hypot(tx, ty) || 1;
+      tx /= tn;
+      ty /= tn;
+      const half = 0.13;
+      for (let step = 0; step < steps; step += 1) {
+        const t = (step + 0.5) / steps;
+        const px = previous.x + dx * t;
+        const py = previous.y + dy * t;
+        bucket.fibers.moveTo(px - tx * half, py - ty * half);
+        bucket.fibers.lineTo(px + tx * half, py + ty * half);
       }
-      gloss.moveTo(previous.x, previous.y);
-      gloss.lineTo(current.x, current.y);
     }
   }
-  return { all, shiny };
+
+  return { buckets: [...buckets.values()] };
 }
 
-/** Trois passes batchées : ombre portée, base du fil, reflet satin/fill. */
+/**
+ * Rendu filamentaire : passes ordonnées du fond vers la lumière. Les largeurs
+ * et décalages sont exprimés en millimètres pour rester stables au zoom.
+ */
 function paintThreads(
   ctx: CanvasRenderingContext2D,
   layer: ThreadLayer,
   scale: number,
 ): void {
-  const widthMm = Math.max(THREAD_DIAMETER_MM, Math.min(1.2, 0.8 / scale));
+  if (layer.buckets.length === 0) return;
+  const widthMm = Math.max(THREAD_DIAMETER_MM, Math.min(1.2, 0.85 / scale));
+  const threadPx = widthMm * scale;
+  const outerAlpha = ctx.globalAlpha;
+
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  ctx.save();
-  ctx.translate(0.6 / scale, 0.8 / scale);
-  const outerAlpha = ctx.globalAlpha;
-  ctx.globalAlpha = outerAlpha * 0.18;
-  ctx.strokeStyle = "#000000";
-  ctx.lineWidth = widthMm * 1.15;
-  for (const path of layer.all.values()) ctx.stroke(path);
-  ctx.restore();
+  const pass = (
+    widthFactor: number,
+    alpha: number,
+    style: (bucket: ThreadBucket) => string,
+    offsetX = 0,
+    offsetY = 0,
+    pathOf: (bucket: ThreadBucket) => Path2D = (bucket) => bucket.path,
+    alphaOf: (bucket: ThreadBucket) => number = () => 1,
+  ) => {
+    ctx.save();
+    ctx.translate(offsetX / scale, offsetY / scale);
+    for (const bucket of layer.buckets) {
+      ctx.globalAlpha = Math.min(1, outerAlpha * alpha * alphaOf(bucket));
+      ctx.lineWidth = widthMm * widthFactor;
+      ctx.strokeStyle = style(bucket);
+      ctx.stroke(pathOf(bucket));
+    }
+    ctx.restore();
+  };
 
-  ctx.lineWidth = widthMm;
-  for (const [color, path] of layer.all) {
-    ctx.strokeStyle = color;
-    ctx.stroke(path);
+  // Ombre ambiante large, puis contact immédiat : la broderie se détache du
+  // tissu au lieu de flotter dessus.
+  pass(2.5, 0.055, () => "#2c1f15", 1.6, 2.2);
+  pass(1.3, 0.24, () => "#241a12", 0.7, 0.95);
+
+  // Halo pelucheux : le fil n'a pas de contour net, ses fibres diffusent.
+  pass(1.55, 0.1, (bucket) => shadeColor(bucket.color, 0.96));
+
+  // Bord sombre du fil, cœur teinté, puis reflet orienté.
+  pass(1, 0.95, (bucket) => shadeColor(bucket.color, 0.62 + bucket.tone * 0.02));
+  pass(0.8, 1, (bucket) => shadeColor(bucket.color, THREAD_TONES[bucket.tone]));
+  pass(
+    0.3,
+    0.3,
+    (bucket) => whitenColor(bucket.color, 0.58),
+    -0.18,
+    -0.22,
+    (bucket) => bucket.path,
+    (bucket) => (bucket.gloss ? 1 : 0.45),
+  );
+
+  if (threadPx >= 1.5) {
+    // Deux veinures opposées : lumière sur le dessus, ombre sous la mèche.
+    pass(
+      0.11,
+      0.34,
+      (bucket) => whitenColor(bucket.color, 0.36),
+      -0.25,
+      -0.1,
+    );
+    pass(0.09, 0.2, (bucket) => shadeColor(bucket.color, 0.62), 0.24, 0.12);
+  }
+  if (threadPx >= 2) {
+    pass(
+      0.07,
+      0.2,
+      (bucket) => whitenColor(bucket.color, 0.5),
+      0,
+      0,
+      (bucket) => bucket.fibers,
+    );
   }
 
-  ctx.globalAlpha = outerAlpha * 0.35;
-  ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = widthMm * 0.35;
-  ctx.save();
-  ctx.translate(0, -widthMm * 0.25);
-  for (const path of layer.shiny.values()) ctx.stroke(path);
-  ctx.restore();
   ctx.restore();
 }
 
@@ -714,9 +923,9 @@ function threadLayer(
   bucket: number,
   dpr: number,
 ): HTMLCanvasElement | null {
-  const key = `${motifIdentity(motif)}|${fabricId}|${assignment.length}|${bucket.toFixed(
-    4,
-  )}|${dpr.toFixed(2)}`;
+  const key = `thread-v2|${motifIdentity(motif)}|${fabricId}|${
+    assignment.length
+  }|${bucket.toFixed(4)}|${dpr.toFixed(2)}`;
   const index = threadCache.findIndex(
     (entry) =>
       entry.key === key &&
@@ -752,7 +961,7 @@ function threadLayer(
   ctx.translate(-geometry.outer.x, -geometry.outer.y);
   paintThreads(
     ctx,
-    buildThreadPaths(motif, assignment, 1, motif.stitches.length),
+    buildThreadPaths(motif, assignment, 1, motif.stitches.length, renderBucket),
     renderBucket,
   );
 
@@ -946,7 +1155,7 @@ export default function PatternCanvas({
     if (realistic) {
       // Les points futurs restent en fantôme pendant la lecture.
       if (!atRest) {
-        const ghost = buildThreadPaths(motif, assignment, limit, total);
+        const ghost = buildThreadPaths(motif, assignment, limit, total, view.scale);
         ctx.save();
         ctx.globalAlpha = GHOST_ALPHA;
         paintThreads(ctx, ghost, view.scale);
@@ -978,7 +1187,7 @@ export default function PatternCanvas({
       if (!painted && limit > 1) {
         paintThreads(
           ctx,
-          buildThreadPaths(motif, assignment, 1, limit),
+          buildThreadPaths(motif, assignment, 1, limit, view.scale),
           view.scale,
         );
       }

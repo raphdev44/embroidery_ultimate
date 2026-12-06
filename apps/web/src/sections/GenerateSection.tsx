@@ -14,6 +14,8 @@ interface Props {
   canGenerate: boolean;
   isRaster: boolean;
   bitmapSettings: BitmapSettings;
+  /** Nom du moteur de numérisation actif, pour information. */
+  engineName?: string | null;
   error: string | null;
   info: string | null;
   warnings: string[];
@@ -28,6 +30,7 @@ export default function GenerateSection({
   canGenerate,
   isRaster,
   bitmapSettings,
+  engineName = null,
   error,
   info,
   warnings,
@@ -49,6 +52,11 @@ export default function GenerateSection({
             retiré par couleur, puis les contours sont simplifiés. Toute la génération
             passe par /api/generate.
           </p>
+          {engineName ? (
+            <p className="hint">
+              Moteur actif : <strong>{engineName}</strong>
+            </p>
+          ) : null}
           <div className="field-grid">
             <label className="field">
               <span>Nombre de couleurs</span>

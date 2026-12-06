@@ -11,6 +11,7 @@ pub mod compensation;
 pub mod compose;
 pub mod correct;
 pub mod demo;
+pub mod digitizer;
 pub mod document;
 pub mod dst;
 pub mod edit;
@@ -19,6 +20,7 @@ pub mod font;
 pub mod geometry;
 pub mod metrics;
 pub mod model;
+pub mod moteur_h;
 pub mod optimize;
 pub mod pes;
 pub mod polygon;
@@ -30,6 +32,10 @@ pub mod sequencing;
 pub mod svg;
 pub mod underlay;
 
+pub use digitizer::{
+    CLASSIC_DIGITIZER_ID, DigitizeError, DigitizeRequest, Digitized, Digitizer, DigitizerInfo,
+    DigitizerRegistry, MOTEUR_H_DIGITIZER_ID, MoteurHDigitizer, registry,
+};
 pub use model::{Motif, Point, Stitch, StitchObject, StitchType};
 
 /// Version du moteur (affichée par `/api/health`).

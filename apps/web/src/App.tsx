@@ -7,6 +7,7 @@ import {
   editMotif,
   exportMotif,
   fetchDemo,
+  fetchEngines,
   fetchPresets,
   generate,
   optimize,
@@ -18,6 +19,7 @@ import ContextRail from "./sections/ContextRail";
 import EditSection from "./sections/EditSection";
 import ExportSection from "./sections/ExportSection";
 import GenerateSection from "./sections/GenerateSection";
+import SettingsDialog from "./sections/SettingsDialog";
 import PatternSection from "./sections/PatternSection";
 import PreviewSection from "./sections/PreviewSection";
 import QualitySection from "./sections/QualitySection";
@@ -28,9 +30,11 @@ import {
   availableFormats,
   canGenerateArtwork,
   hoopFromMachine,
+  loadEngine,
   loadPreviewMode,
   optimizeSummary,
   productionSheetHtml,
+  saveEngine,
   savePreviewMode,
   togglePreviewMode,
   type BitmapSettings,
@@ -39,6 +43,7 @@ import {
 import type {
   ComposeElement,
   EditOperation,
+  EnginesPayload,
   ExportFormat,
   MotifPayload,
   Presets,
@@ -145,6 +150,10 @@ export default function App() {
   const [previewMode, setPreviewMode] = useState<PreviewMode>(() =>
     loadPreviewMode(modeStorage()),
   );
+  const [engines, setEngines] = useState<EnginesPayload | null>(null);
+  const [enginesError, setEnginesError] = useState<string | null>(null);
+  const [engineId, setEngineId] = useState<string>(() => loadEngine(modeStorage()) ?? "");
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
     fetchPresets()
@@ -176,6 +185,30 @@ export default function App() {
   useEffect(() => {
     savePreviewMode(previewMode, modeStorage());
   }, [previewMode]);
+
+  useEffect(() => {
+    fetchEngines()
+      .then((data) => {
+        setEngines(data);
+        setEnginesError(null);
+        setEngineId((current) =>
+          data.engines.some((engine) => engine.id === current)
+            ? current
+            : data.default_id,
+        );
+      })
+      .catch((error: unknown) => {
+        setEnginesError(
+          error instanceof Error
+            ? error.message
+            : "Impossible de charger les moteurs de numérisation.",
+        );
+      });
+  }, []);
+
+  useEffect(() => {
+    if (engineId) saveEngine(engineId, modeStorage());
+  }, [engineId]);
 
   const applyPayload = useCallback((next: MotifPayload) => {
     payloadRef.current = next;
@@ -243,7 +276,13 @@ export default function App() {
     setExportMessage(null);
     setExportError(null);
     try {
-      const data = await generate(artwork.file, machineId, fabricId, bitmapSettings);
+      const data = await generate(
+        artwork.file,
+        machineId,
+        fabricId,
+        bitmapSettings,
+        engineId,
+      );
       applyPayload(data);
       setGenerateInfo(
         `Motif généré : ${data.indicators.total_points} points, ${data.indicators.color_count} couleur(s).`,
@@ -255,7 +294,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [applyPayload, artwork, bitmapSettings, fabricId, machineId]);
+  }, [applyPayload, artwork, bitmapSettings, engineId, fabricId, machineId]);
 
   const handleDemo = useCallback(async () => {
     setLoading(true);
@@ -505,6 +544,8 @@ export default function App() {
   const selectedMachine =
     presets?.machines.find((item) => item.id === machineId) ?? payload?.machine ?? null;
   const hoop = hoopFromMachine(selectedMachine) ?? DEFAULT_HOOP;
+  const activeEngine =
+    engines?.engines.find((engine) => engine.id === engineId) ?? null;
 
   return (
     <div
@@ -575,17 +616,29 @@ export default function App() {
             ))}
           </nav>
 
-          <button
-            type="button"
-            className="nav-toggle"
-            aria-pressed={navOpen}
-            aria-label={navOpen ? "Replier la navigation" : "Déployer la navigation"}
-            title={navOpen ? "Replier la navigation" : "Déployer la navigation"}
-            onClick={() => setNavOpen((open) => !open)}
-          >
-            <span aria-hidden="true">{navOpen ? "«" : "»"}</span>
-            <span className="nav-toggle-label">Replier</span>
-          </button>
+          <div className="sidebar-bottom">
+            <button
+              type="button"
+              className="side-settings"
+              aria-label="Ouvrir les paramètres"
+              title="Paramètres — moteur de numérisation"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <span className="side-settings-icon" aria-hidden="true" />
+              <span className="nav-toggle-label">Paramètres</span>
+            </button>
+            <button
+              type="button"
+              className="nav-toggle"
+              aria-pressed={navOpen}
+              aria-label={navOpen ? "Replier la navigation" : "Déployer la navigation"}
+              title={navOpen ? "Replier la navigation" : "Déployer la navigation"}
+              onClick={() => setNavOpen((open) => !open)}
+            >
+              <span aria-hidden="true">{navOpen ? "«" : "»"}</span>
+              <span className="nav-toggle-label">Replier</span>
+            </button>
+          </div>
         </aside>
 
         <section className="workbench">
@@ -739,6 +792,7 @@ export default function App() {
                   canGenerate={canGenerateArtwork(artwork)}
                   isRaster={artwork?.kind === "image"}
                   bitmapSettings={bitmapSettings}
+                  engineName={activeEngine?.name ?? null}
                   error={generateError}
                   info={generateInfo}
                   warnings={warnings}
@@ -787,6 +841,10 @@ export default function App() {
         <span>{payload ? `${payload.indicators.total_points} points` : "Prêt"}</span>
         <span className="status-sep" aria-hidden="true" />
         <span className="status-machine">{hoop.label}</span>
+        <span className="status-sep" aria-hidden="true" />
+        <span className="status-engine" title={activeEngine?.description ?? ""}>
+          {activeEngine ? activeEngine.name : "Moteur…"}
+        </span>
         <span className="status-spacer" />
         <span className="status-tip">Ctrl+1…5 étapes · Ctrl+B contexte · Alt+A aperçu</span>
         <span className="status-sep" aria-hidden="true" />
@@ -794,6 +852,22 @@ export default function App() {
         <span className="status-sep" aria-hidden="true" />
         <span>v0.1</span>
       </footer>
+
+      <SettingsDialog
+        open={settingsOpen}
+        engines={engines}
+        activeId={engineId}
+        error={enginesError}
+        onSelect={(id) => {
+          setEngineId(id);
+          setGenerateInfo(
+            engines?.engines.find((engine) => engine.id === id)?.name
+              ? `Moteur actif : ${engines.engines.find((engine) => engine.id === id)?.name}.`
+              : null,
+          );
+        }}
+        onClose={() => setSettingsOpen(false)}
+      />
     </div>
   );
 

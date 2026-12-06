@@ -22,8 +22,11 @@ import {
 } from "./state";
 import {
   DEFAULT_PREVIEW_MODE,
+  ENGINE_STORAGE_KEY,
   FABRIC_PREVIEW_FALLBACK,
   PREVIEW_MODE_KEY,
+  loadEngine,
+  saveEngine,
   fabricPreviewColor,
   fabricWeavePitchMm,
   lightenColor,
@@ -203,7 +206,7 @@ describe("digitalisation bitmap", () => {
       backgroundMode: "auto_borders",
       backgroundColor: "#ffffff",
       backgroundTolerance: 18,
-      backgroundScope: "connected",
+      backgroundScope: "auto",
       excludeColors: "",
     });
     expect(BITMAP_SIMPLIFY_OPTIONS.map((option) => option.value)).toEqual([0.2, 0.4, 0.8]);
@@ -219,7 +222,7 @@ describe("digitalisation bitmap", () => {
       backgroundMode: "auto_borders",
       backgroundColor: "#ffffff",
       backgroundTolerance: 18,
-      backgroundScope: "connected",
+      backgroundScope: "auto",
       excludeColors: "",
     });
     expect(normalizeBitmapSettings({ maxColors: 4.6 })).toEqual({
@@ -229,7 +232,7 @@ describe("digitalisation bitmap", () => {
       backgroundMode: "auto_borders",
       backgroundColor: "#ffffff",
       backgroundTolerance: 18,
-      backgroundScope: "connected",
+      backgroundScope: "auto",
       excludeColors: "",
     });
     expect(
@@ -259,7 +262,7 @@ describe("digitalisation bitmap", () => {
       }),
     ).toMatchObject({
       backgroundMode: "auto_borders",
-      backgroundScope: "connected",
+      backgroundScope: "auto",
       backgroundColor: "#ffffff",
       backgroundTolerance: 0,
     });
@@ -465,6 +468,48 @@ describe("tissu et échelle de l'aperçu", () => {
     expect(scaleBucket(4)).toBe(4);
     expect(scaleBucket(0.3)).toBe(0.5);
     expect(scaleBucket(Number.NaN)).toBe(1);
+  });
+});
+
+describe("moteur de numérisation actif", () => {
+  function engineStorage(initial: string | null) {
+    const store = {
+      value: initial,
+      getItem(key: string) {
+        return key === ENGINE_STORAGE_KEY ? store.value : null;
+      },
+      setItem(key: string, value: string) {
+        if (key === ENGINE_STORAGE_KEY) store.value = value;
+      },
+    };
+    return store;
+  }
+
+  it("lit et persiste un identifiant valide", () => {
+    const storage = engineStorage("moteur-h");
+    expect(loadEngine(storage)).toBe("moteur-h");
+    saveEngine("classique", storage);
+    expect(storage.value).toBe("classique");
+    expect(loadEngine(storage)).toBe("classique");
+  });
+
+  it("ignore une valeur absente ou invalide", () => {
+    expect(loadEngine(null)).toBeNull();
+    expect(loadEngine(engineStorage(null))).toBeNull();
+    expect(loadEngine(engineStorage("moteur inconnu !"))).toBeNull();
+  });
+
+  it("tolère un stockage indisponible", () => {
+    const broken: PreviewModeStorage = {
+      getItem() {
+        throw new Error("refusé");
+      },
+      setItem() {
+        throw new Error("refusé");
+      },
+    };
+    expect(loadEngine(broken)).toBeNull();
+    expect(() => saveEngine("moteur-h", broken)).not.toThrow();
   });
 });
 

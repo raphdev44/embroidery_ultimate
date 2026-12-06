@@ -307,6 +307,9 @@ async fn generate_hors_cadre_reste_genere_puis_export_refuse() {
         ),
         ("fabric_id", None, b"coton"),
         ("target_width_mm", None, b"200"),
+        // Deux aplats de couleur : le mode zones conserve l'emprise réelle
+        // (le mode lignes, résolu automatiquement, suit le squelette).
+        ("digitize_mode", None, b"zones"),
     ])
     .await;
     let (status, body) = json_response(response).await;
@@ -978,4 +981,101 @@ async fn generate_exclude_colors_retire_la_zone_visee() {
     let assignment = body["assignment"].as_array().unwrap();
     assert_eq!(assignment.len(), 1, "{assignment:?}");
     assert_eq!(body["indicators"]["color_count"], 1);
+}
+
+#[tokio::test]
+async fn engines_exposent_le_moteur_classique() {
+    let response = router()
+        .oneshot(
+            Request::builder()
+                .uri("/api/engines")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["default_id"], "classique");
+    let engines = body["engines"].as_array().expect("engines");
+    assert!(
+        engines
+            .iter()
+            .any(|engine| engine["id"] == "classique" && engine["name"].is_string()),
+        "{engines:?}"
+    );
+    assert!(
+        engines
+            .iter()
+            .any(|engine| engine["id"] == "moteur-h" && engine["name"].is_string()),
+        "{engines:?}"
+    );
+}
+
+#[tokio::test]
+async fn health_expose_le_moteur_actif() {
+    let response = router()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["digitizer"], "classique");
+}
+
+#[tokio::test]
+async fn generate_accepte_le_moteur_demande() {
+    let response = post_multipart(&[
+        ("artwork", Some("logo.svg"), SVG_SIMPLE),
+        ("fabric_id", None, b"coton"),
+        ("digitizer", None, b"classique"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["indicators"]["total_points"].as_u64().unwrap() > 100);
+}
+
+#[tokio::test]
+async fn generate_png_avec_le_moteur_h() {
+    let png = png_fixture();
+    let response = post_multipart(&[
+        ("artwork", Some("logo.png"), &png),
+        ("fabric_id", None, b"coton"),
+        ("digitizer", None, b"moteur-h"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["indicators"]["total_points"].as_u64().unwrap() > 100);
+    let assignment = body["assignment"].as_array().expect("assignment");
+    assert!(!assignment.is_empty());
+    let stitch_type = assignment[0]["stitch_type"].as_str().unwrap_or("");
+    assert!(
+        stitch_type == "fill+satin" || stitch_type == "satin" || stitch_type == "run",
+        "{stitch_type}"
+    );
+}
+
+#[tokio::test]
+async fn generate_refuse_un_moteur_inconnu() {
+    let response = post_multipart(&[
+        ("artwork", Some("logo.svg"), SVG_SIMPLE),
+        ("fabric_id", None, b"coton"),
+        ("digitizer", None, b"inexistant"),
+    ])
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = body["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("Moteur de numérisation inconnu"),
+        "{message}"
+    );
+    assert!(message.contains("classique"), "{message}");
 }

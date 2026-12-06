@@ -7,6 +7,7 @@ import type {
   ApiErrorBody,
   ComposeElement,
   EditOperation,
+  EnginesPayload,
   ExportFormat,
   MotifPayload,
   OptimizeResponse,
@@ -41,16 +42,24 @@ export function fetchDemo(): Promise<MotifPayload> {
   return getJson<MotifPayload>("/api/demo-motif");
 }
 
+export function fetchEngines(): Promise<EnginesPayload> {
+  return getJson<EnginesPayload>("/api/engines");
+}
+
 export function generate(
   artwork: File,
   machineId: string,
   fabricId: string,
   bitmap: BitmapSettings,
+  engineId?: string,
 ): Promise<MotifPayload> {
   const form = new FormData();
   form.append("artwork", artwork, artwork.name);
   form.append("machine_id", machineId);
   form.append("fabric_id", fabricId);
+  if (engineId) {
+    form.append("digitizer", engineId);
+  }
   form.append("max_colors", String(bitmap.maxColors));
   form.append("target_width_mm", String(bitmap.targetWidthMm));
   form.append("simplify_mm", String(bitmap.simplifyMm));
@@ -59,7 +68,9 @@ export function generate(
     form.append("background_color", bitmap.backgroundColor);
   }
   form.append("background_tolerance", String(bitmap.backgroundTolerance));
-  form.append("background_scope", bitmap.backgroundScope);
+  if (bitmap.backgroundScope !== "auto") {
+    form.append("background_scope", bitmap.backgroundScope);
+  }
   const excludeColors = (bitmap.excludeColors ?? "")
     .split(",")
     .map((color) => color.trim())

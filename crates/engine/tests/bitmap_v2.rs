@@ -5,7 +5,7 @@ use std::io::Cursor;
 
 use broderie_engine::assign_bitmap::assign_bitmap;
 use broderie_engine::bitmap::{
-    BitmapArtwork, BitmapOptions, parse_bitmap, validate_source_dimensions,
+    BitmapArtwork, BitmapOptions, DigitizeMode, parse_bitmap, validate_source_dimensions,
 };
 use broderie_engine::model::{Point, StitchType};
 use broderie_engine::presets::COTON;
@@ -58,6 +58,9 @@ fn options() -> BitmapOptions {
     BitmapOptions {
         target_width_mm: 100.0,
         simplify_mm: 0.4,
+        // Ces tests vérifient le mode zones ; le mode automatique est couvert
+        // par `bitmap_v3.rs`.
+        digitize_mode: DigitizeMode::Zones,
         ..BitmapOptions::default()
     }
 }
@@ -170,6 +173,128 @@ fn deux_rectangles_donnent_deux_remplissages() {
     for (x, y) in &fills {
         assert!(*x >= 0.0 && *x <= 100.1, "x={x}");
         assert!(*y >= 0.0 && *y <= 50.1, "y={y}");
+    }
+}
+
+#[test]
+fn contour_lisse_suit_le_cercle_sans_escalier() {
+    // Cercle de 120 px dans une image de 140 px : à 100 mm de large, le pixel
+    // vaut 0,71 mm et l'escalier ne peut pas être effacé par la seule
+    // simplification. Le contour doit rester sur le cercle, sans cran à 90°.
+    let mut image = blank(140, 140);
+    for y in 0..140u32 {
+        for x in 0..140u32 {
+            let dx = x as f64 + 0.5 - 70.0;
+            let dy = y as f64 + 0.5 - 70.0;
+            if dx.hypot(dy) <= 60.0 {
+                image.put_pixel(x, y, Rgba([210, 60, 90, 255]));
+            }
+        }
+    }
+
+    let artwork = analyze(image, &options());
+    assert_eq!(artwork.components.len(), 1, "{:?}", artwork.warnings);
+    let component = &artwork.components[0];
+    assert!(
+        component.outer.len() >= 24,
+        "{} sommets",
+        component.outer.len()
+    );
+
+    let scale = 100.0 / 140.0;
+    let center = 70.0 * scale;
+    let radius = 60.0 * scale;
+    for point in &component.outer {
+        let measured = ((point.0 - center).powi(2) + (point.1 - center).powi(2)).sqrt();
+        assert!(
+            (measured - radius).abs() < 1.2,
+            "sommet hors du cercle : r={measured} pour {radius}"
+        );
+    }
+
+    let n = component.outer.len();
+    let mut spikes = 0usize;
+    for index in 0..n {
+        let prev = component.outer[(index + n - 1) % n];
+        let current = component.outer[index];
+        let next = component.outer[(index + 1) % n];
+        let (ax, ay) = (current.0 - prev.0, current.1 - prev.1);
+        let (bx, by) = (next.0 - current.0, next.1 - current.1);
+        let (na, nb) = (ax.hypot(ay), bx.hypot(by));
+        if na < 1e-9 || nb < 1e-9 {
+            continue;
+        }
+        let turn = ((ax * bx + ay * by) / (na * nb))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        if turn >= 60.0 {
+            spikes += 1;
+        }
+    }
+    assert_eq!(spikes, 0, "crans d'escalier conservés : {spikes}");
+}
+
+#[test]
+fn aplat_de_couleur_repose_sur_une_base_tatami() {
+    // Zone de couleur pleine : elle doit être piquée sur une base tatami à 90°
+    // (pas seulement un edge run), avant la couverture fine.
+    let mut image = blank(200, 200);
+    rect(&mut image, 20, 20, 180, 180, [40, 140, 90, 255]);
+
+    let artwork = analyze(image, &options());
+    let generated = generate(&artwork, 5.0);
+    assert_eq!(generated.assignment.len(), 1);
+    assert_eq!(generated.assignment[0].stitch_type, "fill");
+
+    let stitches: Vec<&broderie_engine::model::Stitch> = generated
+        .objects
+        .iter()
+        .flat_map(|object| object.stitches.iter())
+        .collect();
+    let base: Vec<&broderie_engine::model::Stitch> = stitches
+        .iter()
+        .copied()
+        .filter(|stitch| broderie_engine::model::is_underlay_fill(stitch))
+        .collect();
+    assert!(base.len() > 100, "base tatami = {}", base.len());
+    for stitch in &base {
+        assert!(
+            (stitch.spacing - 2.0).abs() < 1e-9,
+            "espacement de base {}",
+            stitch.spacing
+        );
+    }
+
+    let first_cover = stitches
+        .iter()
+        .position(|stitch| {
+            stitch.stitch_type == StitchType::Fill
+                && !broderie_engine::model::is_underlay_fill(stitch)
+        })
+        .expect("couverture");
+    let last_base = stitches
+        .iter()
+        .rposition(|stitch| broderie_engine::model::is_underlay_fill(stitch))
+        .expect("base tatami");
+    assert!(
+        last_base < first_cover,
+        "la base doit précéder la couverture"
+    );
+
+    assert!(
+        stitches
+            .iter()
+            .any(|stitch| stitch.stitch_type == StitchType::Run && stitch.underlayer),
+        "edge run conservé en plus de la base"
+    );
+    for stitch in &base {
+        assert!(
+            (9.99..=90.01).contains(&stitch.x) && (9.99..=90.01).contains(&stitch.y),
+            "point de base hors de l'aplat : ({}, {})",
+            stitch.x,
+            stitch.y
+        );
     }
 }
 
@@ -405,7 +530,7 @@ fn fond_interieur_retire_par_couleur_explicite_et_portee_all() {
     let mut settings = options();
     settings.background_mode = broderie_engine::bitmap::BackgroundMode::Color;
     settings.background_color = Some([221, 170, 204]);
-    settings.background_scope = broderie_engine::bitmap::BackgroundScope::All;
+    settings.background_scope = Some(broderie_engine::bitmap::BackgroundScope::All);
     settings.background_tolerance = 24.0;
 
     let artwork = analyze(image, &settings);

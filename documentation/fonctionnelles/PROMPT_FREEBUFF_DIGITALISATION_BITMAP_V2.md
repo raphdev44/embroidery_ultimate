@@ -1,3 +1,5 @@
+> ⚠️ SUPERSEDED le 06/12/2026 par `PROMPT_FREEBUFF_DIGITALISATION_BITMAP_V3.md` (v3 : mode ligne dédié, invariants durs de génération, suppression du fond activée par défaut). Ne pas exécuter ce prompt.
+
 Tu travailles dans C:\DEV\projet_broderie. Le backend Rust et le frontend web sont en place (MVP livré et vérifié). Cette tranche est la digitalisation bitmap v2 (backlog BL-502, exigence SF-03.1), qui remplace complètement l’approche v1 jugée médiocre par le PO (voir diagnostic).
 
 Lis d’abord :

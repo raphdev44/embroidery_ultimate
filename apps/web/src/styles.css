@@ -2258,12 +2258,55 @@ select:focus-visible {
   flex-basis: 22px;
 }
 
+/* Paramètres et repli, groupés en bas du volet latéral. */
+.sidebar-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.side-settings {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.35);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.side-settings:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.68);
+}
+
+.side-settings-icon {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  background-color: currentColor;
+  opacity: 0.8;
+  -webkit-mask: url("/settings-gear.webp") center / contain no-repeat;
+  mask: url("/settings-gear.webp") center / contain no-repeat;
+  transition: opacity 0.15s ease;
+}
+
+.side-settings:hover .side-settings-icon {
+  opacity: 1;
+}
+
 .nav-toggle {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  margin-top: auto;
+  margin-top: 0;
   padding: 8px 6px;
   border: 1px solid rgba(255, 255, 255, 0.55);
   border-radius: 10px;
@@ -2826,5 +2869,155 @@ select:focus-visible {
 
   .toolbar-panel-toggle span:last-child {
     display: none;
+  }
+}
+
+/* Fenêtre de paramétrage : moteur de numérisation actif. */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(35, 28, 21, 0.42);
+  backdrop-filter: blur(3px);
+}
+
+.settings-dialog {
+  width: min(640px, 100%);
+  max-height: min(82vh, 760px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 22px 24px;
+  border-radius: 16px;
+  border: 1px solid rgba(120, 95, 70, 0.28);
+  background: var(--card);
+  box-shadow: 0 24px 60px rgba(35, 28, 21, 0.28);
+}
+
+.settings-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.settings-head h2 {
+  margin: 2px 0 6px;
+  font-size: 22px;
+}
+
+.settings-head .hint {
+  max-width: 46ch;
+}
+
+.engine-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.engine-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  text-align: left;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #fffdf9;
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.engine-option:hover {
+  border-color: rgba(160, 82, 45, 0.45);
+  box-shadow: 0 6px 18px -14px rgba(35, 28, 21, 0.7);
+}
+
+.engine-option.selected {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 1px rgba(160, 82, 45, 0.35),
+    0 10px 24px -18px rgba(160, 82, 45, 0.9);
+  background: linear-gradient(180deg, #fffdf8, #fbf3e8);
+}
+
+.engine-option-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding-right: 26px;
+}
+
+.engine-option-head strong {
+  font-size: 15px;
+}
+
+.engine-option-head code {
+  font-size: 11px;
+  color: var(--muted);
+  background: rgba(120, 100, 80, 0.09);
+  border-radius: 999px;
+  padding: 2px 7px;
+}
+
+.engine-badge {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent-dark);
+  border: 1px solid rgba(160, 82, 45, 0.3);
+  border-radius: 999px;
+  padding: 2px 7px;
+}
+
+.engine-description {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.engine-check {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  color: var(--accent);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.settings-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+
+.status-engine {
+  color: var(--muted);
+  font-size: 12px;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 620px) {
+  .settings-dialog {
+    padding: 18px;
+  }
+
+  .settings-foot {
+    flex-direction: column;
+    align-items: stretch;
   }
 }
