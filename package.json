@@ -1,0 +1,16 @@
+{
+  "name": "broderie-atelier",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "npm --prefix apps/web run build",
+    "test": "npm --prefix apps/web test",
+    "desktop:dev": "node scripts/desktop.mjs dev",
+    "desktop:build": "node scripts/desktop.mjs build",
+    "desktop:build:exe": "node scripts/desktop.mjs build --no-bundle",
+    "desktop:check": "node scripts/desktop.mjs check"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

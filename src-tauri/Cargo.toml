@@ -1,0 +1,18 @@
+[package]
+name = "broderie-desktop"
+description = "Fenêtre desktop de l'atelier de broderie (Tauri + Axum embarqué)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Crate autonome : la compilation Tauri ne s'invite pas dans `cargo test --workspace`.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+axum = "0.8.9"
+broderie-api = { path = "../crates/api" }
+tauri = { version = "2", features = [] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net"] }
