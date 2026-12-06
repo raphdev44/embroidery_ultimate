@@ -150,7 +150,9 @@ PORT=8081 ./target/release/broderie-api.exe
 
 Le binaire sert l'API (`/api/health`, `/api/presets`, `/api/demo-motif`,
 `/api/generate`, `/api/correct`, `/api/optimize`, `/api/compose`, `/api/edit`,
-`/api/export/dst`, `/api/export/pes`) **et** le frontend compilé.
+`/api/export/dst`, `/api/export/pes`) **et** le frontend compilé. Les corps de
+requête JSON ou multipart sont plafonnés à **64 Mio** ; au-delà, l'API répond
+`413` avec un message français.
 `POST /api/compose` assemble des formes (rectangle, ellipse, étoile, cadre,
 ligne), du lettrage vectoriel et des motifs déjà brodés, chacun avec son
 placement (centre, échelle, rotation, miroirs) et sa couleur ; les objets sont
